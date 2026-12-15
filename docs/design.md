@@ -1186,7 +1186,8 @@ Deliberate ones. Anything else that differs is a bug.
   settings 7, encoding history 6, `LCS` 5, Valkey's own behaviour 4, persistence 3, ACL users,
   `HELP` subcommands, pub/sub and pipelining backpressure 1 each), and 43 by Valkey's runner as
   needing to control the server itself (`external:skip`; a block of tests skipped at once, such
-  as the whole `maxmemory` unit, counts once). The run takes about half a minute.
+  as the whole `maxmemory` unit, counts once). On Linux the runner has one more of those, a
+  test only Linux has, so 235. The run takes about half a minute.
 
   One test is skipped for a question this suite raised rather than a decision already made:
   `PIPELINING stresser` writes 100,000 commands before reading any reply, and vapor, which
@@ -1233,7 +1234,8 @@ Two more jobs test that binary rather than compiling their own: "Valkey suite su
 `tests/conformance/run.py`, and "Client ..." runs `tests/clients/run.sh` once per client
 library, in parallel, with the library's toolchain set up and its dependency cache kept. Both
 start once the image is built, alongside the test job, so they add to a run's length only what
-they take beyond it: about a minute.
+they take beyond it: about 40 seconds (the image job takes under two minutes with its cache,
+the new jobs about half a minute each after it).
 
 ### `release.yml`
 
