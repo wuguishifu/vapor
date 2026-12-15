@@ -175,40 +175,72 @@ idea of the protocol.
 ## Values (`vapor-store`)
 
 A value is a `Blob`: a run of bytes held in chunks. What `Blob` guarantees is on the type's doc
-comment; this is how it's meant to work.
+comment; this is how it works.
 
 ```
-Blob    { inner: Arc<Inner> }                   clone = bump one reference count
-Inner   { chunks: Vec<Arc<Chunk>>, ends: Vec<u64>, memory: Arc<Memory> }
+Blob    { inner: Arc<Inner> }                    clone = bump one reference count
+Inner   { pieces: Vec<Piece>, memory: Arc<Memory> }
+Piece   { end: u64, chunk: Arc<Chunk> }          end = the value's length up to this chunk's end
 Chunk   { bytes, with capacity <= chunk_size }   uncounted from Memory when dropped
 ```
 
-- **Chunks vary in length**, from 1 byte to `chunk_size` (1 MiB by default). `ends` holds running
-  totals, so the chunk for a byte offset is a binary search away. Chunks vary so that one value
-  can be spliced into another by moving chunks; fixed-size chunks would mean shifting every byte
-  after the splice.
+- **Chunks vary in length**, from 1 byte to `chunk_size` (1 MiB by default). Each piece holds a
+  running total, so the chunk for a byte offset is a binary search away, without touching the
+  chunks. Chunks vary so that one value can be spliced into another by moving chunks; fixed-size
+  chunks would mean shifting every byte after the splice.
 - **A small value is one chunk of exactly its size.** A value written with a known length (a
   `SET`) gets full chunks and one exact-size tail.
 - **Copy on write, at two levels.** Changing a `Blob` whose `Inner` is shared (a reader, or a
-  clone) first copies the vector of chunk pointers, not the chunks. Changing a chunk that's
-  shared copies that chunk. So a download in flight keeps the bytes it started with, and the
-  writer pays for at most the chunks it touches.
+  clone) first copies the vector of pieces, not the chunks. Changing a chunk that's shared copies
+  that chunk. So a download in flight keeps the bytes it started with, and the writer pays for
+  at most the chunks it touches. A chunk is only ever written through a reference the compiler
+  knows is the only one (`Arc::get_mut`), so this can't be got wrong by forgetting a check.
+- **A value nothing shares is changed in place.** Overwriting copies only the bytes written.
 - **Small appends are amortized.** `append(&[u8])` fills the last chunk's spare capacity, growing
   it geometrically up to `chunk_size`, then starts new chunks. A million one-byte `APPEND`s cost
   about what one large one does.
 - **Large appends and overwrites move chunks.** `append_blob` and `write_blob_at` take the other
-  blob's chunks. They copy only the chunks the seam cuts through, and may leave a short chunk at
-  each seam. Nothing compacts those yet.
+  blob's chunks. They copy only at the seams: what's left of a chunk the splice cuts through,
+  together with its neighbour when the two fit in one chunk. That's at most one chunk's worth for
+  an append and two for a splice, plus one for a spliced-in value whose last chunk has spare
+  capacity to trim (one that was grown by appends, not one read off a socket).
+- **Chunks stay well filled.** Two things hold after every operation: any two neighbouring chunks
+  hold more than `chunk_size` bytes between them, and no chunk but the last has spare capacity.
+  So a value of `len` bytes is in at most `2·len/chunk_size + 1` chunks however it was put
+  together, it takes less than `len + chunk_size` bytes, and nothing needs compacting later. The
+  worst case is full chunks alternating with one-byte chunks, which is what appending values of
+  `chunk_size + 1` bytes one after another makes.
 - **`write_at` past the end fills the gap with zeros**, as `SETRANGE` requires. The zeros are
-  real chunks and count against the limit.
+  real chunks and count against the limit. They're allocated in the call, so a command doesn't
+  ask for a large gap while it holds a lock (see [Memory limit](#memory-limit)).
+- **`write_blob_at` hands back what it replaced**, as a `Displaced`. Freeing chunks is work in
+  proportion to their size, which rule 2 keeps out from under locks, so a command holds on to it
+  until its guard is gone. The other operations free a chunk or two at most.
+- **The list of pieces is the one thing that grows with a value**, at 16 bytes a chunk. Unsharing
+  a blob copies it and bumps a reference count per chunk, and a splice moves it. That's a few
+  microseconds per gigabyte of value at the default chunk size, and the only cost under a lock
+  that grows with a value's size. If values of hundreds of gigabytes turn up, a second level of
+  index would bound it; nothing outside `Blob` would change.
 
-`BlobReader` implements `bytes::Buf` over a blob or a range of one, so the server can hand it to
-a vectored write. It holds the chunks it still has to send and nothing else.
+`BlobReader` implements `bytes::Buf` over a blob or a range of one, including `chunks_vectored`,
+so the server can hand it to a vectored write. It reads the value as it was when the reader was
+made. What it keeps alive meanwhile:
+
+- A reader of a few chunks out of many (up to 64) takes references to just those. A client slow
+  to take a `GETRANGE` reply holds that much of a value that's since been deleted, and no more.
+- Any other reader starts out sharing the blob's list of pieces, because copying a long list
+  isn't work to do under a lock. That keeps the whole value alive. Each time it advances it
+  checks whether it's the last holder of the list (the key was deleted or replaced, and no other
+  reader of the same value is left). From then on it holds only the chunks of its range that it
+  hasn't finished, and drops each one as it finishes it. So a deleted value is freed as its last
+  download goes, rather than when it ends. While several downloads of one deleted value are in
+  flight, all of it stays until one is left.
 
 `BlobWriter` builds a blob of a known length. The server reads from the socket straight into
 `buf()`, which is the unfilled rest of the current chunk and never longer than what the value
-still needs. Chunks are allocated zeroed, so this needs no `unsafe`, and are paid for from the
-`Reservation` the writer was given.
+still needs. Chunks are allocated zeroed, so this needs no `unsafe`, one at a time as the bytes
+reach them, and are paid for from the `Reservation` the writer was given. Dropping a writer
+frees its chunks and gives back the rest of the reservation.
 
 ### Memory accounting
 
@@ -218,8 +250,18 @@ still needs. Chunks are allocated zeroed, so this needs no `unsafe`, and are pai
 - every key, and a fixed estimate of the bookkeeping per key;
 - reservations for values still arriving.
 
+A chunk counts itself when it's allocated and uncounts itself when it's dropped, so the counter
+follows the allocations however chunks are shared between values, readers and writers. A
+`BlobWriter` takes a chunk's bytes over from its reservation rather than counting them a second
+time. The keyspace counts keys and their bookkeeping with the same two calls
+(`Memory::count` and `Memory::uncount`), when it inserts and removes them.
+
 A chunk shared between values counts once. A value that's deleted while a client is downloading it
-stays counted until that download finishes, because the memory really is still in use.
+stays counted for as long as that download still holds it, because the memory really is still in
+use.
+
+Not counted: what a value takes besides its chunks. That's 48 bytes a value and 64 bytes a chunk
+(the list entry and the chunk's header), which the per-key estimate should allow for.
 
 `chunk_size` lives in `Memory` so tests can make it tiny (16 bytes, say) and push small values
 across chunk boundaries. Property tests for `Blob` do exactly that, against a `Vec<u8>` model.
@@ -242,7 +284,8 @@ Entry   { value: Value, expires_at: Option<u64>, last_used }
   A command takes one guard at a time and never calls `Store::reserve` or `ensure_memory` while
   holding one, since those lock shards to make room.
 - **Deferred frees.** A guard keeps every value it removes or replaces and drops them after it
-  has released its locks (rule 2).
+  has released its locks (rule 2). What `Blob::write_blob_at` replaces inside a value comes back
+  to the command as a `Displaced`, which it likewise drops after its guard.
 - **The time.** A guard reads the clock once when it's made. Every decision about expiry within
   one command uses that one reading.
 
@@ -433,7 +476,9 @@ and exits. There's nothing to save.
   this asks "are we over the limit now", so small writes can pass it by a little.
 
 A handler that can grow a value by much more than its arguments (`SETRANGE` with a far offset)
-reserves the growth itself before taking its guard.
+reserves the growth itself before taking its guard. It builds the zeros there too, with a
+`BlobWriter` on that reservation, and under the guard only appends them: `Blob::write_at`
+allocates whatever gap it's asked to fill, which isn't work to do under a lock.
 
 When either check finds no room, the store makes room in this order:
 

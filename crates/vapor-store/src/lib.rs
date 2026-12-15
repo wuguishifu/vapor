@@ -12,11 +12,12 @@
 //!   [`Guard`].
 
 mod blob;
+mod chunk;
 mod clock;
 mod memory;
 mod store;
 
-pub use blob::{Blob, BlobReader, BlobWriter};
+pub use blob::{Blob, BlobReader, BlobWriter, Displaced};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use memory::{Memory, OutOfMemory, Reservation};
 pub use store::{
