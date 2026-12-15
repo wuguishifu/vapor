@@ -80,12 +80,8 @@ LABEL org.opencontainers.image.source="https://github.com/wuguishifu/vapor" \
 COPY --from=binary /vapor /usr/local/bin/vapor
 # vapor binds to 127.0.0.1 by default, which nothing outside the container could reach.
 ENV VAPOR_BIND=0.0.0.0
-# mimalloc gives freed memory back to the system only once a purge delay has passed (a second by
-# default), and then only when some later allocation or free gets round to it: a server that goes
-# quiet after a burst of expiring blobs would keep their memory. With no delay a freed chunk goes
-# back at once. See "Giving memory back" in docs/design.md. The resident-memory test in
-# crates/vapor-server/tests/it/memory.rs reads this line and runs the binary with it.
-ENV MIMALLOC_PURGE_DELAY=0
+# Nothing for the allocator: the binary gives freed memory back by itself, here as anywhere else
+# (see "Giving memory back" in docs/design.md).
 EXPOSE 6379
 # Not root. Numeric, because scratch has no /etc/passwd to look a name up in.
 USER 65532:65532

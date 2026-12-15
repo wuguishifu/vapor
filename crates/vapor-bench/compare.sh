@@ -15,7 +15,8 @@
 #                           redis-benchmark (default: all of them)
 #   VAPOR_BENCH_SERVERS     which servers, of: vapor redis (default: both)
 #   VAPOR_BENCH_PURGE_DELAY what vapor gets as MIMALLOC_PURGE_DELAY: a number of milliseconds,
-#                           or "unset" (default 0, as the Docker image sets it)
+#                           or "unset" (the default: the binary as it runs anywhere, image
+#                           included)
 #   VAPOR_BENCH_PORT        the first of the three ports it uses (default 16379)
 
 set -euo pipefail
@@ -25,7 +26,7 @@ OUT=${1:-$ROOT/target/bench/$(date +%Y%m%d-%H%M%S)}
 shift || true
 SCENARIOS=${VAPOR_BENCH_SCENARIOS:-small large latency transactions blobs redis-benchmark}
 read -r -a order <<<"${VAPOR_BENCH_SERVERS:-vapor redis}"
-PURGE_DELAY=${VAPOR_BENCH_PURGE_DELAY:-0}
+PURGE_DELAY=${VAPOR_BENCH_PURGE_DELAY:-unset}
 PORT=${VAPOR_BENCH_PORT:-16379}
 VAPOR_PORT=$PORT
 REDIS_PORT=$((PORT + 1))

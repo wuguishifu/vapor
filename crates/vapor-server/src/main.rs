@@ -1,16 +1,16 @@
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use vapor_server::config::LogLevel;
 use vapor_server::{Config, Server, health};
 
 // Values are allocated and freed in megabyte chunks by many threads at once, and freeing one
-// has to give the memory back to the system. mimalloc does that once `MIMALLOC_PURGE_DELAY` has
-// passed, and only when something later prompts it: the image sets the delay to 0, so freed
-// chunks go back at once. See "Giving memory back" in docs/design.md.
+// has to give the memory back to the system: `give_memory_back` sees to that. See "Giving memory
+// back" in docs/design.md.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -33,6 +33,7 @@ fn main() -> ExitCode {
     }
     let config = cli.config;
     init_logging(config.loglevel);
+    give_memory_back();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -61,20 +62,65 @@ async fn serve(config: Config) -> std::io::Result<()> {
             format!("couldn't listen on {bind}:{port}: {error}"),
         )
     })?;
-    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
-        // The image sets it. Anywhere else, say why memory may not come back when it's freed.
-        info!(
-            "MIMALLOC_PURGE_DELAY isn't set: freed memory goes back to the system a second or \
-             more after it's freed, and not at all while the server is idle. Set it to 0, as \
-             the image does, to give it back at once"
-        );
-    }
     info!(
         version = vapor_server::VERSION,
         address = %server.local_addr(),
         "ready to accept connections"
     );
     server.run(shutdown_signal()).await
+}
+
+/// Starts a thread that has mimalloc give freed memory back to the system ten times a second, for
+/// as long as the process runs.
+///
+/// mimalloc gives a freed chunk's pages back (purges them) once its purge delay has passed, a
+/// second by default, but only when a later allocation or free somewhere gets round to checking.
+/// A server that goes quiet after a burst would keep its peak for good. This thread is what gets
+/// round to it on an idle server, so memory goes back within the delay and a tick of it being
+/// freed. Memory freed more recently than that is left alone, so an upload that replaces a value
+/// reuses the old value's pages, as it would without the thread; purging every chunk as it's
+/// freed (`MIMALLOC_PURGE_DELAY=0`) made such uploads two to six times slower.
+///
+/// The thread changes none of mimalloc's settings, so an operator's `MIMALLOC_*` variables still
+/// apply. With a delay of 0 or -1 nothing is ever waiting to be purged, and each tick is a few
+/// loads.
+fn give_memory_back() {
+    const TICK: Duration = Duration::from_millis(100);
+    let spawned = std::thread::Builder::new()
+        .name("vapor-purge".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(TICK);
+                purge_expired();
+            }
+        });
+    if let Err(error) = spawned {
+        warn!(%error, "couldn't start the thread that gives freed memory back to the system");
+    }
+}
+
+/// Has mimalloc purge whatever has waited out its purge delay, in every arena, whichever thread
+/// freed it.
+#[allow(unsafe_code)]
+fn purge_expired() {
+    // Why not safely: the `mimalloc` crate wraps neither call, and nothing else makes mimalloc
+    // purge but an allocation or a free that happens to check. Allocating a large block here
+    // would do it, but by way of mimalloc's internals, which could change, and the block could
+    // take the very pages that are waiting to be purged.
+    //
+    // SAFETY: both are C functions of the mimalloc that is this process's allocator, declared by
+    // `libmimalloc-sys`, the crate that builds it, as its header declares them:
+    // `void mi_thread_init(void)` and `void mi_collect(bool force)`. No pointers go in or come
+    // out. `mi_thread_init` sets up this thread's heap if it isn't yet, and returns at once if
+    // it is: `mi_collect` does nothing on a thread without one, and this thread may never
+    // allocate. `mi_collect(false)` frees what this thread's own heap no longer uses, and purges
+    // the memory whose delay has passed in the arenas, which every thread's allocations and
+    // frees already update at the same time, under mimalloc's own atomics. Neither touches
+    // memory of ours, and mimalloc asks nothing more of a caller.
+    unsafe {
+        libmimalloc_sys::mi_thread_init();
+        libmimalloc_sys::mi_collect(false);
+    }
 }
 
 /// Resolves when the process is asked to stop: `SIGTERM` (what `docker stop` and Kubernetes
