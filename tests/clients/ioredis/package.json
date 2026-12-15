@@ -1,0 +1,12 @@
+{
+  "name": "vapor-ioredis-smoke",
+  "private": true,
+  "description": "Checks that ioredis works against vapor. Run with `npm ci && node smoke.mjs`.",
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "ioredis": "6.2.0"
+  }
+}

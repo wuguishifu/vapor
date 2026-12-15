@@ -1,0 +1,39 @@
+# The units of Valkey's suite that run.py runs against vapor: every unit that tests what vapor
+# has. A test in one of them that vapor can't pass for a reason is in skiplist.txt with it.
+type/string
+type/incr
+keyspace
+expire
+multi
+protocol
+scan
+info
+info-command
+other
+quit
+auth
+introspection
+introspection-2
+limits
+networking
+# Every test is tagged external:skip, since it restarts the server with a memory limit. Run so
+# the count shows that, rather than leaving it out silently.
+maxmemory
+
+# Not run, because they test what vapor doesn't have:
+#   type/list, type/list-2, type/list-3, type/set, type/zset, type/hash, type/stream,
+#   type/stream-cgroups, sort, geo, hyperloglog       data types other than strings
+#   bitops, bitfield                                  bit operations ("Later" in docs/design.md)
+#   lazyfree                                          every test frees a set or a stream
+#   dump                                              DUMP, RESTORE and MIGRATE
+#   scripting, functions                              scripting
+#   pubsub, pubsubshard, tracking                     pub/sub and client-side caching
+#   acl, acl-v2                                       ACL users (and external:skip anyway)
+#   slowlog, latency-monitor                          SLOWLOG, LATENCY
+#   pause                                             CLIENT PAUSE
+#   querybuf, replybufsize                            Redis's own buffer resizing, watched with
+#                                                     DEBUG; querybuf starts with CONFIG SET hz
+#   aofrw, shutdown, wait, oom-score-adj, client-eviction, obuf-limits, memefficiency,
+#   violations, printver, cluster/*                   persistence, replication, Redis's process
+#                                                     and allocator, cluster; nearly all of them
+#                                                     external:skip too

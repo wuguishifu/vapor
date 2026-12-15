@@ -955,7 +955,9 @@ of them often refuses to start. `ECHO` accepts a large argument and streams it b
 - Changing a value in place (`APPEND`, `SETRANGE`, the counters) keeps the key's expiry. `SET`
   without `KEEPTTL`, `GETSET` and `MSET` clear it.
 - `APPEND` and `SETRANGE` refuse a result longer than `proto-max-bulk-len` with Redis's
-  `string exceeds maximum allowed size (proto-max-bulk-len)`, unless it's 0, vapor's default.
+  `string exceeds maximum allowed size (proto-max-bulk-len)`. At 0, vapor's default, the limit
+  is Redis's largest, 2^63 − 1 bytes, so a length that overflows a `long long` is refused as
+  Redis refuses it whatever its limit (`SETRANGE k 9223372036854775807 x`).
 - `INCRBYFLOAT` works in the x87's 80-bit extended format, in software
   (`command/strings/long_double.rs`): it reads numbers as glibc's `strtold` does, correctly
   rounded and in hexadecimal too, adds with round to nearest, and prints with `%.17Lf`'s exact
@@ -1033,8 +1035,8 @@ is the client. Standard commands get around it:
 
 Deliberate ones. Anything else that differs is a bug.
 
-- **Values can pass 512 MB.** `proto-max-bulk-len` defaults to no limit. `SETRANGE` and `APPEND`
-  have no 512 MB ceiling.
+- **Values can pass 512 MB.** `proto-max-bulk-len` defaults to no limit (2^63 − 1 bytes).
+  `SETRANGE` and `APPEND` have no 512 MB ceiling.
 - **`SETRANGE` far past the end is refused with `OOM`** when the gap doesn't fit under
   `maxmemory`, even if the store was under its limit when the command began. Redis only checks
   the limit before the command, then allocates the gap regardless.
@@ -1146,8 +1148,66 @@ Deliberate ones. Anything else that differs is a bug.
 - **Large-value tests** use small chunk and threshold settings to cross every boundary cheaply,
   plus a few real ones (hundreds of megabytes) that check a slow download doesn't delay other
   clients and that memory comes back.
-- **Conformance.** A subset of Valkey's own test suite runs against vapor, and real clients
-  (ioredis, redis-py, go-redis) connect and round-trip values.
+- **Conformance.** A subset of Valkey's own test suite runs against vapor, and three real
+  client libraries connect and use it. Both test a built `vapor` binary, not the code in the
+  test process.
+
+  *Valkey's suite* (`tests/conformance/`). `run.py` builds vapor (or takes `VAPOR_BIN`), starts
+  it on a free port with `--proto-max-bulk-len 512mb`, as Redis has it, fetches Valkey's
+  repository at a pinned commit, runs the units listed in `units.txt` with Valkey's runner in
+  its external-server mode (`--host`, `--port`, one test client, `--durable` so a test that
+  errors fails alone rather than ending the run), stops vapor, and reports. It needs Tcl 8.5 or
+  newer (`TCLSH`). The suite isn't kept in this repository: it's fetched, into
+  `target/conformance` unless `CONFORMANCE_DIR` says otherwise.
+
+  - The pin is Valkey 7.2.17, commit `34feff7af17a7b40341fd55c50578127da37d2f9`. Valkey 7.2 is
+    Redis 7.2.4's code renamed, so its tests are the nearest to Redis 7.4, vapor's reference;
+    from 8.0 Valkey's replies start to differ (`HELLO` and `INFO` name Valkey), and 7.2.17 is
+    the last 7.2 release.
+  - `valkey.patch` is applied to the fetched suite, and says why for each change: standard
+    output line-buffered, and two calls made outside any test that vapor can't answer
+    (`FUNCTION FLUSH`, `CONFIG SET list-max-listpack-size`), which would otherwise end a unit
+    before its tests.
+  - `units.txt` lists the units that test what vapor has, and names the ones it leaves out,
+    with why: other data types, scripting, pub/sub, persistence, replication and the like.
+  - `skiplist.txt` is every test of those units that isn't run, in groups, each with its
+    reason: the suite's own tags (`needs:debug`, `needs:repl`, `needs:save`), tests of what
+    vapor doesn't have (other data types, bit operations, scripting, `MONITOR`, `MOVE`,
+    `SWAPDB`, some subcommands of `CLIENT`, `COMMAND` and `CONFIG`, `INFO` sections), tests of
+    a deliberate difference listed under [Differences from Redis](#differences-from-redis),
+    and tests of Valkey's own behaviour where Redis 7.4 does otherwise. A test that fails
+    because vapor is wrong is a bug, never an entry. `run.py` fails when a test fails, when
+    vapor exits during the run, and when an entry skips nothing, so the list can't outlive
+    the tests it was written for.
+
+  At the pin, 277 tests run and pass. 234 don't run: 191 skipped by the list's groups (data
+  types 47, `needs:debug` 30, replication 21, `COMMAND` subcommands 16, bit operations 10,
+  `INFO` sections 9, `MONITOR` 8, `CLIENT` subcommands 7, `MOVE` and `SWAPDB` 7, scripting 7,
+  settings 7, encoding history 6, `LCS` 5, Valkey's own behaviour 4, persistence 3, ACL users,
+  `HELP` subcommands, pub/sub and pipelining backpressure 1 each), and 43 by Valkey's runner as
+  needing to control the server itself (`external:skip`; a block of tests skipped at once, such
+  as the whole `maxmemory` unit, counts once). On Linux the runner has one more of those, a
+  test only Linux has, so 235. The run takes about half a minute.
+
+  One test is skipped for a question this suite raised rather than a decision already made:
+  `PIPELINING stresser` writes 100,000 commands before reading any reply, and vapor, which
+  stops reading a connection while its replies wait to be written (see
+  [Replies](#replies-1)), and the client, which is still writing, wait for each other for
+  good. Redis buffers the replies instead. redis-py's pipelines do the same with 100,000
+  commands.
+
+  *Clients* (`tests/clients/`). ioredis (Node), redis-py (Python) and go-redis (Go), each a
+  small program in its own directory with its versions pinned (`package-lock.json`,
+  `requirements.txt` with hashes, `go.sum`). `run.sh [client ...]` builds vapor (or takes
+  `VAPOR_BIN`), starts it, runs each program with `VAPOR_ADDR` set, and stops it. Each program
+  checks, over RESP2 and RESP3: the handshake with and without a password and with a wrong one,
+  binary-safe round trips, a 32 MiB value whole and in parts (`APPEND` up, `GETRANGE` down,
+  compared by hash), expiry, pipelines, `MGET`/`MSET`, `SCAN` through the library's own
+  iterator, `DEL`/`UNLINK`/`EXISTS`, `MULTI`/`EXEC` through its transaction API, a `WATCH`
+  retry loop that another connection forces to retry once, and the library's way to send any
+  command. All three send `CLIENT SETINFO` while connecting, and on RESP3 `CLIENT
+  MAINT_NOTIFICATIONS ON moving-endpoint-type internal-ip`, which vapor refuses as Redis 7.4
+  does (`unknown subcommand`); the libraries carry on.
 
 Run before pushing, and in CI:
 
@@ -1168,6 +1228,14 @@ differential tests, and sets `VAPOR_ORACLE_ADDR` to it and `VAPOR_REQUIRE_ORACLE
 build keeps cargo's registry and target dir between runs of a pull request (the Dockerfile's
 cache mounts, saved to the Actions cache), so only the first push compiles everything. The "CI
 result" job sums the others up, and is the one check to require in branch protection.
+
+The image job also takes the static binary out of the image and uploads it as an artifact.
+Two more jobs test that binary rather than compiling their own: "Valkey suite subset" runs
+`tests/conformance/run.py`, and "Client ..." runs `tests/clients/run.sh` once per client
+library, in parallel, with the library's toolchain set up and its dependency cache kept. Both
+start once the image is built, alongside the test job, so they add to a run's length only what
+they take beyond it: about 40 seconds (the image job takes under two minutes with its cache,
+the new jobs about half a minute each after it).
 
 ### `release.yml`
 
@@ -1295,8 +1363,9 @@ What each one delivers:
    errors while queueing and for what counts as modifying a watched key. `EXEC` under the
    exclusive gate, run by dispatch. Differential tests of each rule, `WATCH` from a second
    connection for every command family, and atomicity under load.
-10. **Conformance.** The Valkey suite subset and the client smoke tests in CI, and fixes for
-    whatever they find.
+10. **Conformance.** The Valkey suite subset (`tests/conformance/`) and the client smoke tests
+    (`tests/clients/`), their CI jobs, and fixes for whatever they find, each with a
+    differential test. See [Testing](#testing).
 11. **Benchmarks and docs.** Throughput against Redis for small values, large-value throughput,
     and the latency of small commands during a large transfer. The README, and a command table
     generated from the registry.
