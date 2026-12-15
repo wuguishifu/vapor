@@ -1,0 +1,401 @@
+name: Release
+
+# Two tracks share this workflow. Every merge to main releases a patch version, marked as a
+# prerelease. Running it by hand releases a stable version, bumped by the amount chosen, with notes
+# listing the PRs merged since the last stable release. A release is a GitHub release with a static
+# binary per architecture attached, and a multi-architecture image on GHCR. See "CI and releases"
+# in docs/design.md.
+on:
+  push:
+    branches:
+      - main
+    # Nothing that's released changes when only these do.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE-*'
+  workflow_dispatch:
+    inputs:
+      bump-type:
+        description: How far to bump from the latest release
+        required: true
+        type: choice
+        default: minor
+        options:
+          - major
+          - minor
+          - patch
+
+# Each job asks for what it needs on top of this. The builds compile third-party code (build
+# scripts and proc macros), so their token can only read.
+permissions:
+  contents: read
+
+# Manual runs share the group too: two runs computing versions at once would pick the same one.
+# GitHub keeps only the newest run waiting in a group, so a merge that lands while a manual run is
+# waiting replaces it; start a stable release when nothing else is releasing.
+concurrency:
+  group: release
+  # Never cancel halfway through releasing; queue the next run instead.
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  plan:
+    name: Plan release
+    # Put "skip-release" in the PR title or merge commit message to skip this merge's release, or
+    # "no-deploy" to skip it along with every other deploy workflow. The next merge's release
+    # includes these changes anyway. Manual runs ignore both.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch'
+      || (!contains(github.event.head_commit.message, 'skip-release')
+      && !contains(github.event.head_commit.message, 'no-deploy')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      # 'true' for a manual run's stable release, 'false' for a merge's prerelease
+      stable: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      # A stable release's notes count PRs merged into main, so it has to be built from main.
+      - name: Check branch
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::stable releases are made from main, not $GITHUB_REF_NAME"
+          exit 1
+
+      # The version bump reads tags from the remote, so one commit is enough.
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      # Computed once, here, and handed to every other job, so they can't disagree. Nothing creates
+      # the tag until the release job's last step, so a re-run after a failure computes the same one.
+      - name: Bump version
+        id: version
+        uses: wuguishifu/version-bump-workflow@v1
+        with:
+          # Merges always release a patch; a manual run bumps by the amount it was given.
+          bump-type: ${{ github.event_name == 'workflow_dispatch' && inputs.bump-type || 'patch' }}
+          tag-prefix: v
+          # The first release is a bump on top of 0.0.0.
+          initial-version: 0.0.0
+
+  # Builds the binary for each architecture without publishing anything, so nothing is released
+  # unless every architecture built and passed its checks.
+  build:
+    name: Build linux/${{ matrix.arch }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      # The release job is skipped as soon as any build fails, so don't waste time on the rest.
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          # A native arm64 runner (free for public repositories), so nothing is compiled under
+          # emulation. The release job's platforms come from what these builds upload.
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      # The Dockerfile's binary stage, so a release is compiled exactly as `docker build .` is. A
+      # fresh runner's cache mounts are empty, so nothing from an earlier build can end up in it.
+      - name: Build binary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          docker buildx build \
+            --target binary \
+            --build-arg VAPOR_VERSION="$VERSION" \
+            --output "type=local,dest=$RUNNER_TEMP/binary" \
+            .
+
+      # The version only reaches the binary through a build argument and an environment variable,
+      # so check it arrived. The image is scratch, which has no libraries to link against.
+      - name: Check binary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          BINARY="$RUNNER_TEMP/binary/vapor"
+          file "$BINARY"
+
+          REPORTED=$("$BINARY" --version)
+          if [ "$REPORTED" != "vapor $VERSION" ]; then
+            echo "::error::the binary reports \"$REPORTED\", expected \"vapor $VERSION\""
+            exit 1
+          fi
+          echo "Reports $REPORTED"
+
+          # A dynamically linked binary asks for an interpreter (the dynamic loader) or names the
+          # libraries it needs. A static one, PIE or not, does neither.
+          if readelf -lW "$BINARY" | grep -q 'program interpreter' || readelf -dW "$BINARY" | grep -q '(NEEDED)'; then
+            echo "::error::the binary is dynamically linked, so it won't run on scratch"
+            exit 1
+          fi
+          echo "Statically linked"
+
+      - name: Package binary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # One directory in the tarball, so extracting it doesn't scatter files.
+          NAME="vapor-$VERSION-linux-$ARCH"
+          mkdir -p "$RUNNER_TEMP/package/$NAME" out
+          cp "$RUNNER_TEMP/binary/vapor" README.md LICENSE-MIT LICENSE-APACHE "$RUNNER_TEMP/package/$NAME/"
+          tar -czf "out/$NAME.tar.gz" -C "$RUNNER_TEMP/package" "$NAME"
+
+          # In sha256sum's own format, so `sha256sum -c` checks a download against it.
+          cd out
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          cat "$NAME.tar.gz.sha256"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: vapor-build-linux-${{ matrix.arch }}
+          path: out/
+          retention-days: 1
+          # the tarball is already compressed
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    name: Release ${{ needs.plan.outputs.tag }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # write: creating the release also creates the vX.Y.Z tag that the version bump counts from
+      contents: write
+      # pushing the image to GHCR
+      packages: write
+      # a stable release's notes list the PRs merged since the last one
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # A stable release's notes need the history back to the last stable release, and its tag.
+          fetch-depth: ${{ needs.plan.outputs.stable == 'true' && '0' || '1' }}
+
+      - name: Download builds
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vapor-build-linux-*
+          path: out
+          merge-multiple: true
+
+      # The image is assembled from the same binaries the release attaches, laid out where the
+      # Dockerfile's prebuilt stage looks for them, one per architecture that was built.
+      - name: Unpack binaries
+        id: binaries
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          (cd out && sha256sum -c ./*.sha256)
+
+          BUILT=()
+          for TARBALL in out/vapor-"$VERSION"-linux-*.tar.gz; do
+            NAME=$(basename "$TARBALL" .tar.gz)
+            ARCH=${NAME##*-linux-}
+            mkdir -p "prebuilt/linux-$ARCH"
+            tar -xzf "$TARBALL" -C "prebuilt/linux-$ARCH" --strip-components=1 "$NAME/vapor"
+            BUILT+=("linux/$ARCH")
+          done
+          ls -lR prebuilt
+
+          PLATFORMS=$(IFS=,; echo "${BUILT[*]}")
+          echo "Platforms: $PLATFORMS"
+          echo "platforms=$PLATFORMS" >> "$GITHUB_OUTPUT"
+
+      # The default builder can't build an image for several platforms at once. No QEMU: the
+      # prebuilt path only copies files, so nothing runs for the other architecture.
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # X.Y.Z never moves, edge follows every release, and latest and X.Y follow stable releases.
+      # Pushed before the release is created, so a failure after this leaves tags pointing at an
+      # image with no release; a re-run pushes the same version again and finishes the job.
+      - name: Push image
+        id: image
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          STABLE: ${{ needs.plan.outputs.stable }}
+          PLATFORMS: ${{ steps.binaries.outputs.platforms }}
+        run: |
+          # Registries reject uppercase, which the repository's name can contain.
+          IMAGE="$REGISTRY/${GITHUB_REPOSITORY,,}"
+          TAGS=("$VERSION" edge)
+          if [ "$STABLE" == "true" ]; then
+            TAGS+=(latest "${VERSION%.*}")
+          fi
+
+          ARGS=()
+          for TAG in "${TAGS[@]}"; do
+            echo "Tagging $IMAGE:$TAG"
+            ARGS+=(--tag "$IMAGE:$TAG")
+          done
+
+          # The labels are on each platform's image. GHCR reads a multi-architecture image's
+          # description and repository from the index, so they're annotated there too.
+          SOURCE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          docker buildx build \
+            --platform "$PLATFORMS" \
+            --build-arg BINARY=prebuilt \
+            --build-arg VAPOR_VERSION="$VERSION" \
+            --build-arg VAPOR_REVISION="$GITHUB_SHA" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            --annotation "index:org.opencontainers.image.description=An in-memory key-value store that speaks the Redis protocol and stores values of any size" \
+            --annotation "index:org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+            "${ARGS[@]}" \
+            --push \
+            .
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      # Pulls back what was pushed and runs it, so an image with the wrong binary in it fails here,
+      # before there's a release pointing at it. This runner is amd64; the arm64 binary was run by
+      # its own build.
+      - name: Check image
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+          REPORTED=$(docker run --rm --pull always "$IMAGE:$VERSION" --version)
+          if [ "$REPORTED" != "vapor $VERSION" ]; then
+            echo "::error::the image reports \"$REPORTED\", expected \"vapor $VERSION\""
+            exit 1
+          fi
+          echo "Reports $REPORTED"
+
+      # A stable release lists the PRs merged since the last stable release, or every PR for the
+      # first one.
+      - name: Write release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          STABLE: ${{ needs.plan.outputs.stable }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          if [ "$STABLE" != "true" ]; then
+            {
+              echo "Built from $GITHUB_SHA."
+              echo
+              echo "Image: \`$IMAGE:$VERSION\`"
+            } > "$NOTES"
+            cat "$NOTES"
+            exit 0
+          fi
+
+          # Exact vX.Y.Z tags only, as the version bump counts them.
+          PREVIOUS=$(
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' |
+              while read -r TAG; do
+                if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                  echo "${TAG#v}"
+                fi
+              done |
+              sort -t. -k1,1nr -k2,2nr -k3,3nr |
+              head -1
+          )
+
+          if [ -n "$PREVIOUS" ]; then
+            PREVIOUS_TAG="v$PREVIOUS"
+            RANGE="$PREVIOUS_TAG..$GITHUB_SHA"
+            HEADING="Changes since $PREVIOUS_TAG"
+          else
+            RANGE="$GITHUB_SHA"
+            HEADING="Changes"
+          fi
+          echo "Previous stable release: ${PREVIOUS_TAG:-none}"
+
+          # A PR is in this release when the commit it merged as is. PRs are listed once and matched
+          # against the commits, rather than looked up per commit, which would take a request each.
+          COMMITS="$RUNNER_TEMP/commits"
+          git rev-list "$RANGE" > "$COMMITS"
+          CHANGES=$(
+            gh pr list --state merged --base main --limit 1000 \
+              --json number,title,mergeCommit |
+              jq -r --rawfile commits "$COMMITS" '
+                ($commits | split("\n") | map(select(. != "") | {(.): true}) | add // {}) as $in
+                | map(select($in[.mergeCommit.oid // ""])) | sort_by(.number)
+                | .[] | "- \(.title) (#\(.number))"'
+          )
+
+          {
+            echo "## $HEADING"
+            echo
+            echo "${CHANGES:-No pull requests were merged.}"
+            echo
+            echo "Image: \`$IMAGE:$VERSION\`"
+            echo
+            echo "Built from $GITHUB_SHA."
+          } > "$NOTES"
+          cat "$NOTES"
+
+      # Creating the release creates the tag the next version counts from, so this is the last step
+      # that can fail: anything before it can be re-run and computes the same version.
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          STABLE: ${{ needs.plan.outputs.stable }}
+        run: |
+          ls -l out
+          # A stable release is what "latest" on GitHub points at; prereleases never are.
+          FLAGS=(--latest)
+          if [ "$STABLE" != "true" ]; then
+            FLAGS=(--prerelease --latest=false)
+          fi
+
+          gh release create "$TAG" out/*.tar.gz out/*.sha256 \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${FLAGS[@]}"
+
+  # The artifacts only carry binaries from build to release, so delete them once the release is
+  # out. They're kept (until retention expires) when anything fails, so "Re-run failed jobs" still
+  # has the builds to release.
+  cleanup:
+    name: Delete build artifacts
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete build artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name | startswith("vapor-build-")) | "\(.id) \(.name)"' \
+            | while read -r ID NAME; do
+              echo "Deleting $NAME"
+              gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$ID"
+            done

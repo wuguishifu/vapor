@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
@@ -50,9 +50,70 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --locked
 
+  # The release workflow builds from the same Dockerfile, so a change that breaks it fails here
+  # rather than on main.
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      # A builder that can export its layer cache to GitHub Actions' cache.
+      - name: Setup Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v4
+
+      # The layer cache can't hold the Dockerfile's cache mounts, and the compile step's layer is
+      # invalidated by any change to the source, so cargo's registry and target dir are cached
+      # separately and put back into the builder's cache mounts. A new Cargo.lock starts from the
+      # last cache and saves its own.
+      - name: Cache cargo
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cache-mounts
+          key: docker-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Dockerfile') }}
+          restore-keys: docker-cargo-
+
+      # The ids are the Dockerfile's, and this runner is amd64.
+      - name: Restore cache mounts
+        uses: reproducible-containers/buildkit-cache-dance@v3
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          cache-map: |
+            {
+              "${{ runner.temp }}/cache-mounts/registry": {"id": "vapor-cargo-registry", "target": "/usr/local/cargo/registry"},
+              "${{ runner.temp }}/cache-mounts/target": {"id": "vapor-target-amd64", "target": "/build/target"}
+            }
+          skip-extraction: ${{ steps.cache.outputs.cache-hit }}
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: vapor:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Without VAPOR_VERSION a build reports 0.0.0. Running at all also shows the binary is
+      # static, since the image is scratch.
+      - name: Check image
+        run: |
+          REPORTED=$(docker run --rm vapor:ci --version)
+          if [ "$REPORTED" != "vapor 0.0.0" ]; then
+            echo "::error::the image reports \"$REPORTED\", expected \"vapor 0.0.0\""
+            exit 1
+          fi
+          echo "Reports $REPORTED"
+
   result:
     name: CI result
-    needs: [checks]
+    needs: [checks, image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
