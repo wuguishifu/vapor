@@ -91,6 +91,17 @@ pub struct Config {
     )]
     pub proto_max_bulk_len: u64,
 
+    /// Close a client that leaves this many bytes of replies unread, as Redis's setting does:
+    /// normal <hard> <soft> <seconds>. 0 is no limit
+    #[arg(
+        long,
+        env = "VAPOR_CLIENT_OUTPUT_BUFFER_LIMIT",
+        default_value = "normal 0 0 0",
+        value_name = "LIMITS",
+        value_parser = parse_output_buffer_limits
+    )]
+    pub client_output_buffer_limit: OutputBufferLimits,
+
     /// How much to log: debug, verbose, notice or warning
     #[arg(
         long,
@@ -123,6 +134,7 @@ impl Default for Config {
             tcp_keepalive: 300,
             maxclients: 10000,
             proto_max_bulk_len: 0,
+            client_output_buffer_limit: OutputBufferLimits::default(),
             loglevel: LogLevel::Notice,
             tuning: Tuning::default(),
         }
@@ -167,11 +179,19 @@ pub struct Tuning {
     /// after a command that made it grow.
     pub read_buffer: usize,
     /// Replies collect in the write buffer until it's this long, or until there's nothing left
-    /// to answer. Then they're flushed, and nothing more is read until they have been.
+    /// to answer. Then the socket is given what it will take of them, and what it won't is
+    /// queued in blocks of about this size.
     pub write_buffer_high_water: usize,
     /// A value up to this long is copied into the write buffer. A longer one is written to the
     /// socket straight from its chunks.
     pub inline_blob_max: usize,
+    /// A connection that hasn't had to wait for its socket lets the others on its thread go
+    /// first each time it has read and written this many bytes. That's what keeps a large
+    /// transfer from holding up the small commands of other connections.
+    pub yield_after_bytes: usize,
+    /// And each time it has run this many commands, which does the same for a pipeline that
+    /// never runs dry.
+    pub yield_after_commands: usize,
     /// How long commands in flight get to finish once the server is told to stop.
     pub shutdown_grace: Duration,
 }
@@ -184,6 +204,8 @@ impl Default for Tuning {
             read_buffer: 16 * 1024,
             write_buffer_high_water: 64 * 1024,
             inline_blob_max: 16 * 1024,
+            yield_after_bytes: 1024 * 1024,
+            yield_after_commands: 256,
             shutdown_grace: Duration::from_secs(5),
         }
     }
@@ -267,6 +289,13 @@ fn parse_proto_max_bulk_len(text: &str) -> Result<u64, String> {
     }
 }
 
+fn parse_output_buffer_limits(text: &str) -> Result<OutputBufferLimits, String> {
+    let change = OutputBufferLimitsChange::parse(text.as_bytes()).map_err(str::to_owned)?;
+    let mut limits = OutputBufferLimits::default();
+    limits.apply(&change);
+    Ok(limits)
+}
+
 fn parse_samples(text: &str) -> Result<usize, String> {
     match usize::from_str(text) {
         Ok(samples) if (1..=vapor_store::MAX_SAMPLES).contains(&samples) => Ok(samples),
@@ -315,6 +344,171 @@ pub fn memory_size(text: &[u8]) -> Option<u64> {
     Some(value.wrapping_mul(unit))
 }
 
+/// A limit on the replies that wait to be sent to one client: the `<hard> <soft> <seconds>` of
+/// Redis's `client-output-buffer-limit`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputBufferLimit {
+    /// A client is closed as soon as this many bytes wait. 0 is no limit.
+    pub hard: u64,
+    /// A client is closed once this many bytes have waited for `soft_seconds` on end. 0 is no
+    /// limit.
+    pub soft: u64,
+    pub soft_seconds: u32,
+}
+
+impl OutputBufferLimit {
+    /// Whether this limits anything.
+    pub const fn is_set(&self) -> bool {
+        self.hard != 0 || self.soft != 0
+    }
+}
+
+/// Redis's `client-output-buffer-limit`: a limit for each of its classes of client.
+///
+/// Every client of vapor is a `normal` one, so that's the limit that's enforced. The other two
+/// are kept and reported as Redis keeps and reports them, and apply to nothing, so that what a
+/// script written for Redis sets and reads back is what it would be there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputBufferLimits {
+    pub normal: OutputBufferLimit,
+    pub replica: OutputBufferLimit,
+    pub pubsub: OutputBufferLimit,
+}
+
+/// Redis's own defaults: no limit for normal clients.
+impl Default for OutputBufferLimits {
+    fn default() -> Self {
+        const MB: u64 = 1024 * 1024;
+        OutputBufferLimits {
+            normal: OutputBufferLimit::default(),
+            replica: OutputBufferLimit {
+                hard: 256 * MB,
+                soft: 64 * MB,
+                soft_seconds: 60,
+            },
+            pubsub: OutputBufferLimit {
+                hard: 32 * MB,
+                soft: 8 * MB,
+                soft_seconds: 60,
+            },
+        }
+    }
+}
+
+impl OutputBufferLimits {
+    /// Changes the limits of the classes `change` names.
+    pub fn apply(&mut self, change: &OutputBufferLimitsChange) {
+        let classes = [&mut self.normal, &mut self.replica, &mut self.pubsub];
+        for (limit, new) in classes.into_iter().zip(change.0) {
+            if let Some(new) = new {
+                *limit = new;
+            }
+        }
+    }
+}
+
+/// As `CONFIG GET client-output-buffer-limit` prints them in Redis, which calls a replica a
+/// slave here.
+impl fmt::Display for OutputBufferLimits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let classes = [
+            ("normal", self.normal),
+            ("slave", self.replica),
+            ("pubsub", self.pubsub),
+        ];
+        for (index, (name, limit)) in classes.into_iter().enumerate() {
+            let space = if index == 0 { "" } else { " " };
+            let OutputBufferLimit {
+                hard,
+                soft,
+                soft_seconds,
+            } = limit;
+            write!(f, "{space}{name} {hard} {soft} {soft_seconds}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What a value of `client-output-buffer-limit` changes: the limit of each class it names, in
+/// the order normal, replica, pubsub.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputBufferLimitsChange([Option<OutputBufferLimit>; 3]);
+
+impl OutputBufferLimitsChange {
+    /// Reads a value the way Redis's `updateClientOutputBufferLimit` does, and refuses one in
+    /// its words: `<class> <hard> <soft> <seconds>`, any number of times, with one space
+    /// between words. A class that isn't named keeps its limit, so the empty value changes
+    /// nothing.
+    ///
+    /// Its quirks are kept, since `CONFIG SET` goes through here. The sizes are read as
+    /// `maxmemory` is. The seconds are read by C's `strtoll` and then kept in an `int`: an
+    /// empty word is 0, and a number past an `int` is whatever its low 32 bits say.
+    pub fn parse(text: &[u8]) -> Result<OutputBufferLimitsChange, &'static str> {
+        const NUMBERS: &str =
+            "Error in hard, soft or soft_seconds setting in buffer limit configuration.";
+        // Splitting nothing gives no words, where `split` would give one empty word.
+        let words: Vec<&[u8]> = match text {
+            [] => Vec::new(),
+            text => text.split(|&byte| byte == b' ').collect(),
+        };
+        if !words.len().is_multiple_of(4) {
+            return Err("Wrong number of arguments in buffer limit configuration.");
+        }
+        let mut change = OutputBufferLimitsChange::default();
+        for group in words.chunks_exact(4) {
+            // Redis compares the name as a C string, which ends at the first zero byte.
+            let name = group[0].split(|&byte| byte == 0).next().unwrap_or_default();
+            let class = [&b"normal"[..], b"slave", b"pubsub"]
+                .iter()
+                .position(|class| name.eq_ignore_ascii_case(class))
+                .or_else(|| name.eq_ignore_ascii_case(b"replica").then_some(1))
+                .ok_or("Invalid client class specified in buffer limit configuration.")?;
+            let hard = memory_size(group[1]).ok_or(NUMBERS)?;
+            let soft = memory_size(group[2]).ok_or(NUMBERS)?;
+            let soft_seconds = c_seconds(group[3]).ok_or(NUMBERS)?;
+            change.0[class] = Some(OutputBufferLimit {
+                hard,
+                soft,
+                soft_seconds,
+            });
+        }
+        Ok(change)
+    }
+}
+
+/// A number of seconds as Redis reads one here: with C's `strtoll`, into an `int`, and refused
+/// if that comes out negative or anything follows the number.
+fn c_seconds(text: &[u8]) -> Option<u32> {
+    // A C string ends at the first zero byte.
+    let text = text.split(|&byte| byte == 0).next().unwrap_or_default();
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
+    let start = text.iter().take_while(|byte| blank(byte)).count();
+    let (negative, digits) = match text[start..].split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        _ => (false, &text[start..]),
+    };
+    let count = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    if count == 0 {
+        // No number: `strtoll` says 0 and that it read nothing, which passes only if there
+        // was nothing to read.
+        return text.is_empty().then_some(0);
+    }
+    if count != digits.len() {
+        return None;
+    }
+    let value = digits.iter().fold(0i64, |value, digit| {
+        let digit = i64::from(digit - b'0');
+        if negative {
+            value.saturating_mul(10).saturating_sub(digit)
+        } else {
+            value.saturating_mul(10).saturating_add(digit)
+        }
+    });
+    // The `int` Redis keeps it in holds its low 32 bits.
+    u32::try_from(value as i32).ok()
+}
+
 /// The settings `CONFIG SET` can change while the server runs. Connections read them on every
 /// command, so each is an atomic or behind a lock that's only ever held for a moment.
 ///
@@ -328,15 +522,21 @@ pub struct Settings {
     has_password: AtomicBool,
     timeout: AtomicU64,
     proto_max_bulk_len: AtomicU64,
+    output_buffer_limits: RwLock<OutputBufferLimits>,
+    /// Whether normal clients have a limit, to check without taking the lock.
+    output_limited: AtomicBool,
 }
 
 impl Settings {
     pub fn new(config: &Config) -> Settings {
+        let limits = config.client_output_buffer_limit;
         let settings = Settings {
             requirepass: RwLock::new(None),
             has_password: AtomicBool::new(false),
             timeout: AtomicU64::new(config.timeout),
             proto_max_bulk_len: AtomicU64::new(config.proto_max_bulk_len),
+            output_buffer_limits: RwLock::new(limits),
+            output_limited: AtomicBool::new(limits.normal.is_set()),
         };
         let password = config.requirepass.as_deref().unwrap_or_default();
         settings.set_requirepass(Bytes::copy_from_slice(password.as_bytes()));
@@ -406,6 +606,27 @@ impl Settings {
     pub fn set_proto_max_bulk_len(&self, len: u64) {
         self.proto_max_bulk_len.store(len, Ordering::Relaxed);
     }
+
+    /// `client-output-buffer-limit`, for every class.
+    pub fn output_buffer_limits(&self) -> OutputBufferLimits {
+        *self.output_buffer_limits.read()
+    }
+
+    /// The limit on the replies waiting to be sent to a client, if there is one.
+    pub fn output_buffer_limit(&self) -> Option<OutputBufferLimit> {
+        if !self.output_limited.load(Ordering::Relaxed) {
+            return None;
+        }
+        let limit = self.output_buffer_limits.read().normal;
+        limit.is_set().then_some(limit)
+    }
+
+    pub fn change_output_buffer_limits(&self, change: &OutputBufferLimitsChange) {
+        let mut limits = self.output_buffer_limits.write();
+        limits.apply(change);
+        self.output_limited
+            .store(limits.normal.is_set(), Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +679,8 @@ mod tests {
             "5",
             "--proto-max-bulk-len",
             "512mb",
+            "--client-output-buffer-limit",
+            "normal 64mb 16mb 30",
             "--loglevel",
             "debug",
         ])
@@ -477,6 +700,14 @@ mod tests {
                 tcp_keepalive: 60,
                 maxclients: 5,
                 proto_max_bulk_len: 512 << 20,
+                client_output_buffer_limit: OutputBufferLimits {
+                    normal: OutputBufferLimit {
+                        hard: 64 << 20,
+                        soft: 16 << 20,
+                        soft_seconds: 30,
+                    },
+                    ..OutputBufferLimits::default()
+                },
                 loglevel: LogLevel::Debug,
                 tuning: Tuning::default(),
             }
@@ -500,6 +731,9 @@ mod tests {
             ["--proto-max-bulk-len", "1000"],
             ["--loglevel", "chatty"],
             ["--timeout", "-1"],
+            ["--client-output-buffer-limit", "normal 1mb 0"],
+            ["--client-output-buffer-limit", "master 0 0 0"],
+            ["--client-output-buffer-limit", "normal lots 0 0"],
         ] {
             assert!(parse(&args).is_err(), "{args:?} was accepted");
         }
@@ -537,6 +771,139 @@ mod tests {
             assert_eq!(memory_size(text.as_bytes()), None, "{text:?}");
         }
         assert_eq!(memory_size("1".repeat(128).as_bytes()), None);
+    }
+
+    /// The limits a value of `client-output-buffer-limit` leaves, starting from the defaults.
+    fn limits_after(value: &str) -> Result<String, &'static str> {
+        let change = OutputBufferLimitsChange::parse(value.as_bytes())?;
+        let mut limits = OutputBufferLimits::default();
+        limits.apply(&change);
+        Ok(limits.to_string())
+    }
+
+    // What a Redis 7.4 answers to each of these is in the differential tests; these are the
+    // same cases without one.
+    #[test]
+    fn output_buffer_limits_are_read_as_redis_reads_them() {
+        const DEFAULTS: &str =
+            "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60";
+        assert_eq!(OutputBufferLimits::default().to_string(), DEFAULTS);
+        for (value, limits) in [
+            // Only the classes named change, and naming none changes nothing.
+            ("", DEFAULTS),
+            (
+                "normal 1mb 512kb 10",
+                "normal 1048576 524288 10 slave 268435456 67108864 60 pubsub 33554432 8388608 60",
+            ),
+            (
+                "pubsub 1 2 3",
+                "normal 0 0 0 slave 268435456 67108864 60 pubsub 1 2 3",
+            ),
+            (
+                "NORMAL 1k 2K 3 Replica 4 5 6 slave 7 8 9",
+                "normal 1000 2000 3 slave 7 8 9 pubsub 33554432 8388608 60",
+            ),
+            // The numbers' quirks: a size past 64 bits is the most there is, seconds keep
+            // their low 32 bits, and an empty word is 0.
+            (
+                "normal 99999999999999999999 0 +5",
+                "normal 18446744073709551615 0 5 slave 268435456 67108864 60 pubsub 33554432 \
+                 8388608 60",
+            ),
+            (
+                "normal 1 1 4294967297",
+                "normal 1 1 1 slave 268435456 67108864 60 pubsub 33554432 8388608 60",
+            ),
+            (
+                "normal 7 7 ",
+                "normal 7 7 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60",
+            ),
+            (
+                "normal 7 7 -4294967296",
+                "normal 7 7 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60",
+            ),
+        ] {
+            assert_eq!(limits_after(value).as_deref(), Ok(limits), "{value:?}");
+        }
+        for (value, error) in [
+            (
+                "normal 0 0",
+                "Wrong number of arguments in buffer limit configuration.",
+            ),
+            (
+                "normal  0 0 0",
+                "Wrong number of arguments in buffer limit configuration.",
+            ),
+            (
+                " normal 0 0 0",
+                "Wrong number of arguments in buffer limit configuration.",
+            ),
+            (
+                "master 0 0 0",
+                "Invalid client class specified in buffer limit configuration.",
+            ),
+            (
+                "everyone 0 0 0",
+                "Invalid client class specified in buffer limit configuration.",
+            ),
+            (
+                "normal -1 0 0",
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration.",
+            ),
+            (
+                "normal 0 1tb 0",
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration.",
+            ),
+            (
+                "normal 0 0 -3",
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration.",
+            ),
+            (
+                "normal 0 0 3s",
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration.",
+            ),
+            (
+                "normal 0 0 2147483648",
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration.",
+            ),
+            (
+                "normal 0 0 9223372036854775807",
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration.",
+            ),
+            (
+                "normal 0 0 +",
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration.",
+            ),
+            // One bad class and none of the value is taken.
+            (
+                "normal 1 1 1 pubsub x 0 0",
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration.",
+            ),
+        ] {
+            assert_eq!(limits_after(value), Err(error), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_limit_on_normal_clients_limits_them() {
+        let settings = Settings::new(&Config::default());
+        assert_eq!(settings.output_buffer_limit(), None);
+        // The other classes have limits from the start, which apply to no client vapor has.
+        assert!(settings.output_buffer_limits().pubsub.is_set());
+
+        let change = OutputBufferLimitsChange::parse(b"normal 0 100 5").unwrap();
+        settings.change_output_buffer_limits(&change);
+        assert_eq!(
+            settings.output_buffer_limit(),
+            Some(OutputBufferLimit {
+                hard: 0,
+                soft: 100,
+                soft_seconds: 5
+            })
+        );
+        let change = OutputBufferLimitsChange::parse(b"normal 0 0 5 pubsub 1 1 1").unwrap();
+        settings.change_output_buffer_limits(&change);
+        assert_eq!(settings.output_buffer_limit(), None);
     }
 
     #[test]

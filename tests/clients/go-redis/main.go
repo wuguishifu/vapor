@@ -189,6 +189,31 @@ func keys(r *redis.Client) {
 		check(gets[i].Val() == fmt.Sprint(i), "GET %d in a pipeline", i)
 	}
 
+	// go-redis writes a whole pipeline before it reads the first reply: 43 MB of commands
+	// here, with 41 MB of replies behind them. That's several times what the sockets hold
+	// between them even at their largest, which the 32 MiB value may have made them. The
+	// server has to go on reading with its replies unread, or the write would never finish.
+	step("a pipeline far longer than the sockets hold")
+	const count = 40_000
+	long := r.Pipeline()
+	longSets := make([]*redis.StatusCmd, count)
+	longGets := make([]*redis.StringCmd, count)
+	for i := range longSets {
+		key := fmt.Sprintf("smoke:long:%d", i%1000)
+		longSets[i] = long.Set(ctx, key, fmt.Sprintf("%01000d", i), 0)
+		longGets[i] = long.Get(ctx, key)
+	}
+	must(long.Exec(ctx))
+	for i := range longSets {
+		check(longSets[i].Val() == "OK", "SET %d in a long pipeline", i)
+		check(longGets[i].Val() == fmt.Sprintf("%01000d", i), "GET %d in a long pipeline", i)
+	}
+	longKeys := make([]string, 1000)
+	for i := range longKeys {
+		longKeys[i] = fmt.Sprintf("smoke:long:%d", i)
+	}
+	check(must(r.Unlink(ctx, longKeys...).Result()) == 1000, "UNLINK of the long pipeline's keys")
+
 	step("MSET and MGET")
 	check(must(r.MSet(ctx, "smoke:m1", "a", "smoke:m2", "b").Result()) == "OK", "MSET")
 	values := must(r.MGet(ctx, "smoke:m1", "smoke:missing", "smoke:m2").Result())

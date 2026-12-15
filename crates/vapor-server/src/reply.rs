@@ -1,6 +1,8 @@
 //! What a command answers with, and how that's put on the wire.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::io::IoSlice;
 
 use bytes::{Buf, Bytes, BytesMut};
 use vapor_resp::{Protocol, encode};
@@ -269,6 +271,214 @@ pub(crate) fn encode_reply(
     }
 }
 
+/// The replies a connection hasn't written yet, in the order they go out.
+///
+/// The newest replies are bytes in `tail`, where each reply is encoded. Ahead of it is a queue
+/// of pieces: blocks of older replies' bytes, and the values too long to copy into one, each
+/// where its bytes belong. A value is queued as a reader of its chunks, so a client that asks
+/// for large values faster than it takes them makes the queue hold readers, never copies.
+///
+/// The connection writes from the front with [`chunks_vectored`](Output::chunks_vectored) and
+/// [`advance`](Output::advance). Whatever the socket won't take stays here, and the connection
+/// goes on reading: that's what a client that sends a long pipeline before it reads any reply
+/// needs.
+#[derive(Debug)]
+pub(crate) struct Output {
+    queue: VecDeque<Piece>,
+    tail: BytesMut,
+    /// The bytes the pieces in `queue` have left to send.
+    queued: u64,
+    /// How long `tail` gets before it's worth writing, and is made a block if it can't be.
+    high_water: usize,
+    /// The values of the reply being encoded. Empty between replies.
+    streamed: Vec<Streamed>,
+}
+
+/// How many pieces an empty queue keeps room for.
+const QUEUE_ROOM_KEPT: usize = 64;
+
+#[derive(Debug)]
+enum Piece {
+    Block(Bytes),
+    Value(BlobReader),
+}
+
+impl Output {
+    pub(crate) fn new(high_water: usize) -> Output {
+        Output {
+            queue: VecDeque::new(),
+            tail: BytesMut::new(),
+            queued: 0,
+            high_water,
+            streamed: Vec::new(),
+        }
+    }
+
+    /// Whether everything has been written.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty() && self.tail.is_empty()
+    }
+
+    /// Whether the newest replies have passed the high-water mark: time to write them, or to
+    /// [`seal`](Output::seal) them if they can't be written yet.
+    pub(crate) fn is_high(&self) -> bool {
+        self.tail.len() >= self.high_water
+    }
+
+    /// The bytes of the newest replies, which aren't in the queue yet: `CLIENT LIST`'s `obl`.
+    pub(crate) fn unsealed(&self) -> usize {
+        self.tail.len()
+    }
+
+    /// How many pieces are queued: `CLIENT LIST`'s `oll`.
+    pub(crate) fn pieces(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// The bytes the queued pieces have left to send: `CLIENT LIST`'s `omem`, and what
+    /// `client-output-buffer-limit` bounds. A value counts by its length, as the copy Redis
+    /// would hold of it does.
+    pub(crate) fn queued(&self) -> u64 {
+        self.queued
+    }
+
+    /// Adds a reply at the end. A blob of at most `inline_blob_max` bytes is copied, and a
+    /// longer one is queued as its reader.
+    pub(crate) fn push(&mut self, reply: Reply, protocol: Protocol, inline_blob_max: usize) {
+        encode_reply(
+            reply,
+            protocol,
+            inline_blob_max,
+            &mut self.tail,
+            &mut self.streamed,
+        );
+        // Each value goes behind the bytes that come before it, which are cut off the tail
+        // for that. What follows the last one stays in the tail.
+        let mut cut = 0;
+        for Streamed { at, reader } in self.streamed.drain(..) {
+            let before = self.tail.split_to(at - cut).freeze();
+            cut = at;
+            if !before.is_empty() {
+                self.queued += before.len() as u64;
+                self.queue.push_back(Piece::Block(before));
+            }
+            if reader.has_remaining() {
+                self.queued += reader.remaining() as u64;
+                self.queue.push_back(Piece::Value(reader));
+            }
+        }
+    }
+
+    /// Adds bytes at the end: a reply that's written by something other than a [`Reply`].
+    pub(crate) fn push_with(&mut self, write: impl FnOnce(&mut BytesMut)) {
+        write(&mut self.tail);
+    }
+
+    /// Moves the newest replies into the queue as a block. Without this a client that doesn't
+    /// read would make the tail one allocation that only ever grows; in blocks, what has been
+    /// written is freed a block at a time.
+    ///
+    /// The block is a copy, exactly as long as the replies are. Cut off the tail instead, it
+    /// would share the tail's allocation and keep all of it alive, and a buffer that grew by
+    /// doubling is half room: a queue of such blocks was measured holding 1.6 times the bytes
+    /// in it. `client-output-buffer-limit` bounds those bytes, so what a queue holds has to
+    /// stay close to them.
+    pub(crate) fn seal(&mut self) {
+        if !self.tail.is_empty() {
+            let block = Bytes::copy_from_slice(&self.tail);
+            self.queued += block.len() as u64;
+            self.queue.push_back(Piece::Block(block));
+            // The tail keeps its buffer for the replies that come next, unless one long reply
+            // made it longer than they'll need, as in `advance`.
+            if self.tail.capacity() > self.high_water.saturating_mul(4) {
+                self.tail = BytesMut::new();
+            } else {
+                self.tail.clear();
+            }
+        }
+    }
+
+    /// Fills `dst` with what goes out next, in order, and returns how many slices that is. As
+    /// with [`Buf::chunks_vectored`], it may be less than everything.
+    pub(crate) fn chunks_vectored<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
+        let mut count = 0;
+        for piece in &self.queue {
+            if count == dst.len() {
+                return count;
+            }
+            match piece {
+                Piece::Block(block) => {
+                    dst[count] = IoSlice::new(block);
+                    count += 1;
+                }
+                Piece::Value(reader) => {
+                    let filled = reader.chunks_vectored(&mut dst[count..]);
+                    let offered: usize = dst[count..count + filled].iter().map(|s| s.len()).sum();
+                    count += filled;
+                    // A value with more chunks than there was room for goes out before
+                    // anything behind it does.
+                    if offered < reader.remaining() {
+                        return count;
+                    }
+                }
+            }
+        }
+        if count < dst.len() && !self.tail.is_empty() {
+            dst[count] = IoSlice::new(&self.tail);
+            count += 1;
+        }
+        count
+    }
+
+    /// Marks the first `written` bytes as sent, and lets go of them: a block when it's
+    /// finished, and a value's chunks one by one, so a value that's no longer stored is freed
+    /// as it goes out.
+    pub(crate) fn advance(&mut self, written: usize) {
+        let mut left = written;
+        while left > 0 {
+            match self.queue.front_mut() {
+                Some(Piece::Block(block)) => {
+                    let sent = left.min(block.len());
+                    block.advance(sent);
+                    self.queued -= sent as u64;
+                    left -= sent;
+                    if block.is_empty() {
+                        self.queue.pop_front();
+                    }
+                }
+                Some(Piece::Value(reader)) => {
+                    let sent = left.min(reader.remaining());
+                    reader.advance(sent);
+                    self.queued -= sent as u64;
+                    left -= sent;
+                    if !reader.has_remaining() {
+                        self.queue.pop_front();
+                    }
+                }
+                None => {
+                    self.tail.advance(left);
+                    left = 0;
+                }
+            }
+        }
+        // A buffer that could take more than a few times the high-water mark without growing
+        // was made that long by one long reply. Don't keep it that way. The question is put
+        // to the buffer like this because its capacity doesn't count what has been written
+        // out of it.
+        if self.is_empty()
+            && self
+                .tail
+                .try_reclaim(self.high_water.saturating_mul(4).saturating_add(1))
+        {
+            self.tail = BytesMut::new();
+        }
+        // Nor the room for a long queue, once a client that fell behind has caught up.
+        if self.queue.is_empty() && self.queue.capacity() > QUEUE_ROOM_KEPT {
+            self.queue = VecDeque::new();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use vapor_store::{Blob, Memory};
@@ -293,6 +503,229 @@ mod tests {
             String::from_utf8_lossy(&encoded(reply(), Protocol::Resp3)),
             resp3
         );
+    }
+
+    /// Takes up to `most` bytes off the front of `output`, the way a write does, through at
+    /// most `slices` slices.
+    fn take(output: &mut Output, most: usize, slices: usize) -> Vec<u8> {
+        let mut dst = vec![IoSlice::new(&[]); slices];
+        let count = output.chunks_vectored(&mut dst);
+        let mut taken = Vec::new();
+        for slice in &dst[..count] {
+            let room = most - taken.len();
+            taken.extend_from_slice(&slice[..slice.len().min(room)]);
+        }
+        drop(dst);
+        output.advance(taken.len());
+        taken
+    }
+
+    /// Everything `output` holds, taken `step` bytes at a time.
+    fn drained(output: &mut Output, step: usize, slices: usize) -> Vec<u8> {
+        let mut all = Vec::new();
+        while !output.is_empty() {
+            let taken = take(output, step, slices);
+            assert!(!taken.is_empty(), "nothing was offered of what's left");
+            all.extend_from_slice(&taken);
+        }
+        all
+    }
+
+    #[test]
+    fn output_goes_out_in_order_however_it_is_taken() {
+        let memory = Memory::new(0, 4);
+        let large = Blob::from_slice(&memory, b"abcdefghijklmnopqrstuvwxyz");
+        let small = Blob::from_slice(&memory, b"0123456789");
+        let expected: &[u8] = b"+OK\r\n$26\r\nabcdefghijklmnopqrstuvwxyz\r\n:1\r\n\
+            *3\r\n$26\r\nabcdefghijklmnopqrstuvwxyz\r\n$10\r\n0123456789\r\n\
+            $26\r\nabcdefghijklmnopqrstuvwxyz\r\n-ERR no\r\n+PONG\r\n";
+        for step in [1, 2, 3, 5, 7, 16, 1000] {
+            for slices in [1, 2, 3, 16] {
+                for seal_each in [false, true] {
+                    let mut output = Output::new(8);
+                    let replies = [
+                        Reply::ok(),
+                        Reply::Blob(large.reader()),
+                        Reply::Integer(1),
+                        Reply::Array(vec![
+                            Reply::Blob(large.reader()),
+                            Reply::Blob(small.reader()),
+                            Reply::Blob(large.reader()),
+                        ]),
+                        Reply::error("ERR no"),
+                    ];
+                    let mut all = Vec::new();
+                    for (index, reply) in replies.into_iter().enumerate() {
+                        output.push(reply, Protocol::Resp2, 10);
+                        if seal_each {
+                            output.seal();
+                        }
+                        // Some of it goes out between one reply and the next.
+                        if index % 2 == 1 {
+                            all.extend_from_slice(&take(&mut output, step, slices));
+                        }
+                    }
+                    output.push_with(|out| out.extend_from_slice(b"+PONG\r\n"));
+                    all.extend_from_slice(&drained(&mut output, step, slices));
+                    assert_eq!(
+                        String::from_utf8_lossy(&all),
+                        String::from_utf8_lossy(expected),
+                        "{step} bytes at a time through {slices} slices, sealed: {seal_each}"
+                    );
+                    assert_eq!(
+                        (output.unsealed(), output.pieces(), output.queued()),
+                        (0, 0, 0)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn output_counts_what_is_queued_and_not_what_is_newest() {
+        let memory = Memory::new(0, 4);
+        let large = Blob::from_slice(&memory, b"abcdefghijklmnopqrstuvwxyz");
+        let mut output = Output::new(8);
+        assert!(output.is_empty() && !output.is_high());
+
+        // A reply is in the tail until it's sealed.
+        output.push(Reply::ok(), Protocol::Resp2, 10);
+        assert_eq!(
+            (output.unsealed(), output.pieces(), output.queued()),
+            (5, 0, 0)
+        );
+        assert!(!output.is_high());
+        output.push(Reply::ok(), Protocol::Resp2, 10);
+        assert!(output.is_high());
+        output.seal();
+        assert_eq!(
+            (output.unsealed(), output.pieces(), output.queued()),
+            (0, 1, 10)
+        );
+        assert!(!output.is_high());
+        // Sealing nothing queues nothing.
+        output.seal();
+        assert_eq!(output.pieces(), 1);
+
+        // A value is queued at once, behind the bytes that go before it, and counts by its
+        // length. What follows it is the tail again.
+        output.push(Reply::Blob(large.reader()), Protocol::Resp2, 10);
+        assert_eq!(
+            (output.unsealed(), output.pieces(), output.queued()),
+            (2, 3, 10 + 5 + 26)
+        );
+
+        // What has gone out is no longer counted, part of a piece included.
+        assert_eq!(take(&mut output, 12, 16), b"+OK\r\n+OK\r\n$2");
+        assert_eq!(
+            (output.unsealed(), output.pieces(), output.queued()),
+            (2, 2, 3 + 26)
+        );
+        assert_eq!(take(&mut output, 7, 16), b"6\r\nabcd");
+        assert_eq!(
+            (output.unsealed(), output.pieces(), output.queued()),
+            (2, 1, 22)
+        );
+        assert_eq!(
+            drained(&mut output, 1000, 16),
+            b"efghijklmnopqrstuvwxyz\r\n"
+        );
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn a_queued_value_is_its_chunks_and_lets_go_of_them_as_they_go_out() {
+        let memory = Memory::new(0, 4);
+        let before = memory.used();
+        let large = Blob::from_slice(&memory, b"abcdefghijklmnopqrstuvwxyz");
+        let held = memory.used() - before;
+        assert!(held >= 26);
+
+        let mut output = Output::new(8);
+        for _ in 0..50 {
+            output.push(Reply::Blob(large.reader()), Protocol::Resp2, 10);
+        }
+        // Fifty replies of it are fifty readers of the one value, not fifty copies.
+        assert_eq!(output.queued(), 50 * (5 + 26) + 49 * 2);
+        assert_eq!(memory.used() - before, held);
+
+        // With the value itself gone, the queue is all that holds its chunks.
+        drop(large);
+        assert_eq!(memory.used() - before, held);
+        for _ in 0..49 {
+            assert_eq!(
+                take(&mut output, 33, 16),
+                b"$26\r\nabcdefghijklmnopqrstuvwxyz\r\n"
+            );
+        }
+        assert_eq!(memory.used() - before, held);
+        // The last reader frees each chunk as the write passes it.
+        assert_eq!(take(&mut output, 5 + 8, 16), b"$26\r\nabcdefgh");
+        let left = memory.used() - before;
+        assert!(left < held, "{left} of {held} bytes still held");
+        assert_eq!(drained(&mut output, 5, 16), b"ijklmnopqrstuvwxyz\r\n");
+        assert_eq!(memory.used(), before);
+    }
+
+    #[test]
+    fn nothing_is_offered_ahead_of_a_value_that_did_not_fit() {
+        let memory = Memory::new(0, 4);
+        let large = Blob::from_slice(&memory, b"abcdefghijklmnopqrstuvwxyz");
+        let mut output = Output::new(8);
+        output.push(Reply::Blob(large.reader()), Protocol::Resp2, 10);
+        output.push(Reply::ok(), Protocol::Resp2, 10);
+
+        // Seven chunks of four bytes don't fit three slices with the header: the write is
+        // offered the header and two chunks, and not the bytes that follow the value.
+        let mut dst = [IoSlice::new(&[]); 3];
+        let count = output.chunks_vectored(&mut dst);
+        let offered: Vec<&[u8]> = dst[..count].iter().map(|slice| &**slice).collect();
+        assert_eq!(offered, [&b"$26\r\n"[..], b"abcd", b"efgh"]);
+    }
+
+    #[test]
+    fn a_buffer_one_long_reply_grew_is_not_kept() {
+        // However it's written out: at once, or in pieces that leave little of it in sight.
+        for step in [100, 10_000] {
+            let mut output = Output::new(64);
+            output.push(Reply::bulk("x".repeat(1000)), Protocol::Resp2, usize::MAX);
+            assert!(output.tail.capacity() >= 1000);
+            drained(&mut output, step, 16);
+            assert_eq!(output.tail.capacity(), 0, "{step} bytes at a time");
+
+            // One that's no longer than a few buffers' worth is kept, and all of it is used
+            // again.
+            output.push(Reply::bulk("x".repeat(200)), Protocol::Resp2, usize::MAX);
+            let capacity = output.tail.capacity();
+            assert!((200..=256).contains(&capacity), "{capacity}");
+            drained(&mut output, step, 16);
+            output.push(Reply::bulk("x".repeat(200)), Protocol::Resp2, usize::MAX);
+            assert_eq!(output.tail.capacity(), capacity, "{step} bytes at a time");
+        }
+    }
+
+    #[test]
+    fn a_block_is_as_long_as_its_replies_and_leaves_the_buffer_to_the_next() {
+        let mut output = Output::new(64);
+        output.push(Reply::bulk("x".repeat(100)), Protocol::Resp2, usize::MAX);
+        let capacity = output.tail.capacity();
+        output.seal();
+        assert_eq!((output.unsealed(), output.pieces()), (0, 1));
+        // The block didn't take the buffer with it, room and all: the next replies use it.
+        assert_eq!(output.tail.capacity(), capacity);
+        output.push(Reply::bulk("y".repeat(100)), Protocol::Resp2, usize::MAX);
+        assert_eq!(output.tail.capacity(), capacity);
+
+        // A buffer that one long reply grew isn't kept once the reply is a block.
+        output.push(Reply::bulk("z".repeat(1000)), Protocol::Resp2, usize::MAX);
+        assert!(output.tail.capacity() > 1000);
+        output.seal();
+        assert_eq!(output.tail.capacity(), 0);
+
+        let mut expected = encoded(Reply::bulk("x".repeat(100)), Protocol::Resp2);
+        expected.extend(encoded(Reply::bulk("y".repeat(100)), Protocol::Resp2));
+        expected.extend(encoded(Reply::bulk("z".repeat(1000)), Protocol::Resp2));
+        assert_eq!(drained(&mut output, 300, 16), expected);
     }
 
     #[test]

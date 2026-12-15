@@ -33,8 +33,9 @@ On one 14-core machine, with the load generator on the same machine:
   sets now: without it, at two thirds.
 - **Small commands during large transfers:** with four connections moving 64 MiB values, a
   `PING` takes 1.1 ms at the median in vapor, what an idle server on the same machine takes at that
-  moment, and 4.2 ms in Redis. With one transfer, both take about 1 ms where the idle server takes
-  0.04 ms, which vapor shouldn't: an experiment brought it to 0.12 ms.
+  moment, and 4.2 ms in Redis. With one transfer, both took about 1 ms where the idle server takes
+  0.04 ms, which vapor shouldn't have. It has been fixed since, and takes 0.05 ms
+  ([finding 2](#2-a-large-transfer-delays-other-clients-commands)).
 - **Transactions** of ten `SET`s on other connections cost the probes nothing measurable in either.
 - **Expiring blobs:** both keep up with 200 MiB/s of 4 MiB blobs. vapor holds exactly the blobs
   that haven't expired, and its memory comes back down with them, to 11 MiB from 2 GiB. Redis holds
@@ -275,8 +276,9 @@ control, probed at the same time. "From due" times a probe from when it was due 
   7.5 GiB/s.
 - **With one transfer, both servers are slower than they should be**: about 1 ms at the median
   where the idle server answers in 0.04 ms. In Redis that's one thread taking turns. In vapor it
-  shouldn't happen, and finding 2 under [Where the time goes](#where-the-time-goes) shows that
-  yielding during transfers brings it down to 0.12 ms.
+  shouldn't have happened, and it no longer does: these rows are from before the fix, and
+  [finding 2](#2-a-large-transfer-delays-other-clients-commands) has vapor's numbers since,
+  0.05 ms at the median.
 
 ## Small commands during transactions
 
@@ -703,36 +705,161 @@ document, all taken on macOS, are lower for reads than Linux's would be on the s
 
 ### 2. A large transfer delays other clients' commands
 
+This one is fixed, by the change that made a connection go on reading while its replies wait
+(`fix(server): keep reading while replies wait to be written`). What follows is the finding, the
+fix, and the measurements its two numbers were chosen by.
+
 **What was seen.** In the [latency runs](#small-commands-during-large-transfers), one connection
 moving 64 MiB values put the median `PING` at about 1 ms where the idle control server, probed
 at the same moment, answered in 0.04 ms; that's the server's doing, not the machine's. With four
-transfers vapor and the control server were both at about 1.4 ms, but vapor's tail was longer.
+transfers vapor and the control server were both at about 1.1 ms, but vapor's tail was longer.
 
 **Why.** The connection reads a large value straight into chunks in a loop, and writes one from
 chunks in a loop. Each read or write that doesn't have to wait returns at once, so one poll of
 the connection's task can move many megabytes before tokio's cooperative budget (128 operations)
-makes it yield. Meanwhile any task queued behind it on the same worker thread, like a probe's
-connection that just became readable, waits.
+stops it, and a task stopped by the budget is polled again straight away. Meanwhile nobody is
+looking at the sockets. tokio polls for I/O from one worker thread at a time, an idle one, and
+that's the thread the transfer's task wakes on, since the transfer is what the I/O was. The
+thread would poll again when it ran out of tasks, or had run 61 of them, and inside one long poll
+after another it does neither for milliseconds. A probe that arrives then isn't noticed until it
+does. A connection working through a pipeline that never runs dry keeps its thread the same way.
 
-**The experiment.** The server, built with `tokio::task::yield_now()` after each read in the
-large-argument loop and each write of a streamed reply, against the same build without, with the
-control server alongside (two runs of each, 6 s, 64 MiB values):
+**The fix.** A connection that hasn't had to wait for its socket gives way with
+`tokio::task::yield_now()` each time it has read and written 1 MiB, and each time it has run 256
+commands ("Taking turns" in [design.md](design.md#reading-a-command)). Yielding that way sends
+the thread to poll for I/O and run what's waiting before it comes back to the connection.
+`tokio::task::consume_budget()`, which the first version of this finding proposed as an
+alternative, doesn't: a task that runs out of budget goes straight back on its own thread's
+queue, and nothing is polled in between. Both counts start again when the connection does wait,
+so one that answers a command at a time, or a pipeline its client reads as it goes, never yields
+at all.
 
-| transfers | build | throughput | PING p50 | p99 | p99.9 | control server's PING p50 | p99.9 |
+The two numbers were chosen from the measurements below. They were taken on 15 December 2026 on
+the machine under [Method](#method), from the fix on top of commit `cb7e828`, with no
+`MIMALLOC_*` variable set, which is how the binary runs now. "main" is `cb7e828` itself, and
+"never" is the new loop with yielding turned off. Each row was measured three times, some minutes
+apart, and each cell is the range of the three.
+
+**How many bytes.** 64 MiB transfers, 8 probes, two 6 s runs put together, with the idle control
+server alongside. Throughput is the transfer connections' during the run.
+
+| yields after | 1 transfer | `PING` p50 | p99 | p99.9 | 4 transfers | `PING` p50 | p99.9 |
 |---|---|---|---|---|---|---|---|
-| 1 | as it is | 9.9–10.1 GiB/s | 0.80–0.84 ms | 8.2 ms | 9.8–9.9 ms | 0.04 ms | 0.6 ms |
-| 1 | yielding | 8.3–8.5 GiB/s | 0.12 ms | 1.8–2.0 ms | 2.5–2.7 ms | 0.05 ms | 0.6 ms |
-| 4 | as it is | 10.9–11.1 GiB/s | 1.37–1.38 ms | 3.4–4.4 ms | 6.6–6.9 ms | 1.35 ms | 2.3–2.4 ms |
-| 4 | yielding | 10.3–10.5 GiB/s | 1.43–1.47 ms | 2.2 ms | 2.4 ms | 1.41–1.46 ms | 2.4–2.5 ms |
+| never (main) | 10.2–10.7 GiB/s | 0.61–0.84 ms | 7.4–8.0 ms | 9.2–9.8 ms | 10.8–11.2 GiB/s | 1.36–1.43 ms | 7.0–7.4 ms |
+| never | 9.7–10.8 GiB/s | 0.69–0.84 ms | 7.4–8.3 ms | 8.7–9.3 ms | 10.8 GiB/s | 1.36–1.43 ms | 7.7–8.0 ms |
+| every read or write | 8.1–8.3 GiB/s | 179–313 µs | 2.0–2.3 ms | 2.6–2.7 ms | 10.0–10.5 GiB/s | 1.44–1.56 ms | 2.4–2.6 ms |
+| 64 KiB | 8.4–8.5 GiB/s | 137–266 µs | 1.9–2.0 ms | 2.5–2.6 ms | 10.5–10.7 GiB/s | 1.40–1.43 ms | 2.3–2.5 ms |
+| **1 MiB** | 9.3–9.6 GiB/s | 45–51 µs | 1.9–2.0 ms | 2.4–2.6 ms | 10.9–11.2 GiB/s | 1.34–1.38 ms | 2.3 ms |
+| 4 MiB | 9.1–9.6 GiB/s | 50–53 µs | 2.0–2.3 ms | 2.6–6.5 ms | 11.0–11.1 GiB/s | 1.34–1.38 ms | 2.3–2.4 ms |
+| 16 MiB | 9.5–9.9 GiB/s | 55–61 µs | 3.6–3.8 ms | 4.4–5.2 ms | 11.2 GiB/s | 1.34–1.36 ms | 3.4–4.0 ms |
 
-Yielding cut the median under one transfer by seven times and the tail by four, and under four
-transfers made vapor's probes indistinguishable from the idle server's. It cost 15% of one
-transfer's throughput, because it yields after every read, however small.
+The control server's `PING` took 36 to 44 µs at the median during one transfer (more in the first
+two yielding rows: 53 to 69 µs at 64 KiB, and 164 to 303 µs at every read or write), 0.45 to
+0.64 ms at p99 and 0.56 to 0.68 ms at p99.9. During four it took 1.31 to 1.54 ms at the median
+and 2.2 to 2.6 ms at p99.9. The 4 MiB row's p99.9 was 2.6, 4.2 and 6.5 ms; in the run with the
+last, the control's was 20.6 ms, so something else had the machine.
 
-**Proposed fix.** Yield once per chunk (a megabyte) moved rather than per read, or call
-`tokio::task::consume_budget()` per read so a long transfer runs out of budget sooner. Either
-should keep most of the latency gain for less of the throughput; that's the measurement for the
-follow-up to make.
+- **At 1 to 4 MiB, yielding buys the whole gain.** With one transfer the median falls from 0.6
+  to 0.8 ms to 0.05 ms, against the control's 0.04, p99 from 7.5 ms to 2, and p99.9 from 9 ms to
+  2.5. With four, the probes can't be told from the control's.
+- **The tail grows with the time between yields**: p99 with one transfer is 1.9 to 2.0 ms at
+  1 MiB, 2.0 to 2.3 at 4 MiB and 3.6 to 3.8 at 16 MiB.
+- **Yielding more often than that is worse for everyone.** At 64 KiB and at every read or write
+  the median is three to six times what it is at 1 MiB, the transfer is slower, and at every read
+  or write the control server's own probes slow down with it: the machine is busy with the
+  yields.
+- **It costs one transfer about a tenth of its throughput while other clients are being
+  served**: 9.3 to 9.6 GiB/s at 1 MiB against 10.2 to 10.7. Four transfers lose nothing. The
+  cost isn't the number of yields: 4 MiB costs the same with a quarter as many, and 16 MiB
+  nearly as much with a sixteenth. It hasn't been explained.
+- **Alone, a transfer loses about as much coming down and little going up.** In the `large`
+  scenario, which has no probes, one connection yielding every 1 MiB downloaded at 9.6, 9.8 and
+  8.0 GiB/s in the three measurements, against 10.7, 10.7 and 8.9 on main, and uploaded at 14.6,
+  13.6 and 12.6 against 14.8, 14.9 and 13.0. The second and third were noisy (rounds of one run
+  were up to 30% apart). 4 and 16 MiB were within that noise of 1 MiB, and 64 KiB was a tenth to
+  a fifth slower going up. Four connections were as fast or faster with it: 10.3 to 11.1 GiB/s up
+  against 10.4 to 11.0, and 9.5 to 9.9 down against 9.1 to 9.4.
+- **A tail is left that this doesn't explain.** With one transfer the server's p99 is 2 ms where
+  the control's is 0.6 ms, at every setting, including yielding at every read. So it isn't how
+  long the transfer keeps its thread. It hasn't been looked into.
+
+1 MiB has the shortest tail and costs no more than the settings above it, so that's the number:
+at 10 GiB/s it's a yield every 0.1 ms.
+
+**How many commands.** The same probes, while 1 or 4 connections run
+`redis-benchmark -t set -P 10000`, which keeps 10,000 commands in flight on each. The last column
+is one such connection's throughput on its own.
+
+| yields after | 1 pipeline: `PING` p50 | p99 | 4 pipelines: `PING` p50 | p99 | p99.9 | `SET`s a second |
+|---|---|---|---|---|---|---|
+| never (main) | 1.03–1.10 ms | 2.1 ms | 1.79–1.86 ms | 7.6–8.7 ms | 10.2–10.6 ms | 4.57–4.80 million |
+| never | 1.04–1.10 ms | 2.1–3.9 ms | 1.65–1.85 ms | 7.8–10.1 ms | 10.3–13.0 ms | 4.55–4.77 million |
+| 32 commands | 24–51 µs | 43–183 µs | 52–58 µs | 93–672 µs | 0.11–1.73 ms | 3.37–3.44 million |
+| 128 commands | 25–29 µs | 56–118 µs | 52–58 µs | 115–137 µs | 140–188 µs | 3.81–3.93 million |
+| **256 commands** | 25–30 µs | 83 µs–1.06 ms | 48–61 µs | 128–174 µs | 259–319 µs | 4.17–4.25 million |
+| 512 commands | 23–28 µs | 118–130 µs | 34–58 µs | 268–293 µs | 578–606 µs | 4.19–4.44 million |
+| 1,024 commands | 24–26 µs | 234–243 µs | 54–58 µs | 606–651 µs | 1.08–1.18 ms | 4.45–4.53 million |
+| 2,048 commands | 25–30 µs | 440–827 µs | 53–61 µs | 1.33–1.65 ms | 1.92–2.38 ms | 4.52–4.61 million |
+
+The control server's `PING` took 21 to 30 µs at the median during one pipeline and 34 to 65 µs
+during four, with a p99 of 44 to 143 µs and 76 to 135 µs, and a p99.9 under 0.2 ms. Three runs
+had a blip the control shared: the 1.06 ms at 256 (the control's p99 was 1.03 ms), the 672 µs and
+1.73 ms at 32, and the 3.9 ms in the second row.
+
+- **A deep pipeline on another connection cost a `PING` the same millisecond a large transfer
+  did**, and with four of them nearly two, with a p99 of 8 ms. Yielding at any of these counts
+  takes the median back to the control's.
+- **The tail is the time between yields.** With four pipelines the p99 is the control's at 128
+  commands, 40 µs over it at 256, 0.2 ms over at 512, half a millisecond at 1,024 and a
+  millisecond and a half at 2,048.
+- **The cost is the pipeline's own throughput, and it's steep at the low end.** A yield costs
+  the pipeline 3 to 8 µs, going by these rows, and its commands take a fifth of a microsecond
+  each: 28% at 32 commands, 17% at 128, 10% at 256, 7% at 512, 4% at 1,024 and 2% at 2,048. Only
+  a connection that never waits pays it. One that sends 16 or 64 commands and waits for the
+  replies doesn't yield at all.
+
+256 keeps the tail within tens of microseconds of the control's at p99 and takes a tenth from a
+pipeline that deep, where 128 takes a sixth, so that's the number. 512 would take a few percent
+less and leave another 0.1 to 0.3 ms at the tail, if the single deep pipeline turns out to matter
+more than this allows.
+
+**What it costs everything else.** A connection that waits between commands, or between
+batches, never yields, so the rest should be as it was. `redis-benchmark` with 50 connections
+against main and the fix, both servers up, taking turns, the order swapped each round; the median
+of six rounds of a million commands, and the range:
+
+| | main | with the fix |
+|---|---|---|
+| `-P 16` `PING_INLINE` | 2.22 million (1.83–2.46) | 2.23 million (2.17–2.39) |
+| `-P 16` `PING_MBULK` | 2.32 million (1.93–2.42) | 2.27 million (2.11–2.44) |
+| `-P 16` `SET` | 1.68 million (1.67–1.73) | 1.66 million (1.61–1.68) |
+| `-P 16` `GET` | 1.90 million (1.88–1.95) | 1.90 million (1.89–1.98) |
+| no pipeline, `PING_INLINE` | 173,900 (160,500–176,300) | 174,200 (173,100–175,700) |
+| no pipeline, `PING_MBULK` | 176,100 (159,000–177,700) | 175,300 (171,200–176,900) |
+| no pipeline, `SET` | 166,800 (151,000–168,600) | 165,000 (164,100–166,300) |
+| no pipeline, `GET` | 173,900 (168,400–175,300) | 171,600 (169,300–175,400) |
+
+Pipelined, they're the same. Without a pipeline the fix is about 1% behind in three of the four,
+which is inside the range here; two more runs, taken while another job had half the machine, put
+it 2 to 6% behind. (The six rounds were of a build with a byte count of 4 MiB, which none of
+these connections reaches, and the two later runs of one with 1 MiB.) The new loop does a little
+more for each command than the old one did (it notes what's waiting for `CLIENT LIST`, and checks
+it against the limit), which hasn't been measured on its own.
+
+Large values sent and fetched one at a time lose nothing. The `large` scenario on one connection,
+two runs of each, with yielding off and at 1 MiB:
+
+| | yielding off | every 1 MiB |
+|---|---|---|
+| 1 MiB values, up | 7.44–7.50 GiB/s | 7.42–7.50 GiB/s |
+| 1 MiB values, down | 11.31–11.33 GiB/s | 11.31–11.33 GiB/s |
+| 4 MiB values, up | 13.77–13.96 GiB/s | 13.50–13.93 GiB/s |
+| 4 MiB values, down | 15.27–15.35 GiB/s | 15.17–15.22 GiB/s |
+
+And one 256 MiB value sent and fetched by a Python client, nine round trips against each of main
+and the fix, taking turns: 8.1 to 10.1 GB/s up on main (and one of 5.6) against 8.3 to 9.3 with
+the fix, and 7.5 to 9.0 down against 7.7 to 8.9. With ten other processes keeping ten cores busy,
+both fell to between 3.6 and 7.9 GB/s and stayed level with each other.
 
 ### 3. Freed memory wasn't going back to the system
 

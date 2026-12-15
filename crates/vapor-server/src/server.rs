@@ -164,6 +164,9 @@ pub struct Shared {
 pub(crate) struct Stats {
     pub connections_received: AtomicU64,
     pub rejected_connections: AtomicU64,
+    /// Connections closed for holding more unsent output than `client-output-buffer-limit`
+    /// allows.
+    pub output_limit_disconnections: AtomicU64,
     /// Commands a second over the last moments, as the timer measured it.
     pub ops_per_sec: AtomicU64,
 }

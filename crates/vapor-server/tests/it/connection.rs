@@ -1,5 +1,6 @@
 //! The connection itself: pipelines however they're split, inline commands, protocol errors,
-//! limits before authentication, and the read and write buffers.
+//! limits before authentication, and the read buffer. What a connection does with replies its
+//! client isn't reading is in `output.rs`.
 
 use std::time::Duration;
 
@@ -7,14 +8,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::support::client::escape;
 use crate::support::normalize::client_fields;
-use crate::support::{
-    Client, Config, PASSWORD, TestServer, Tuning, differential, pattern, tiny_config,
-};
+use crate::support::{Client, Config, PASSWORD, TestServer, Tuning, differential, tiny_config};
 
 /// A pipeline of everything a connection reads: multibulk and inline commands, empty and long
 /// arguments, errors in the middle, a blank line. In three parts: 13 commands, a `HELLO 3`
 /// (whose reply names the connection, so it differs each time), and 2 more.
-fn pipeline() -> [Vec<u8>; 3] {
+pub(crate) fn pipeline() -> [Vec<u8>; 3] {
     let long = "x".repeat(300);
     let mut before = Vec::new();
     before.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
@@ -40,20 +39,29 @@ fn pipeline() -> [Vec<u8>; 3] {
 
 /// Sends `input` in the pieces given, pausing between them so each arrives on its own, and
 /// returns everything the server sends before it closes the connection.
-async fn send_in_pieces(server: &TestServer, pieces: &[&[u8]]) -> Vec<u8> {
+///
+/// A client that's `reading` takes what has come after each piece, so replies are read while
+/// the rest of a command is still to be written. One that isn't leaves them all for the end.
+async fn send_in_pieces(server: &TestServer, pieces: &[&[u8]], reading: bool) -> Vec<u8> {
     let mut client = server.connect().await;
+    let mut replies = Vec::new();
+    let mut buf = [0; 1024];
     for piece in pieces {
         client.send_raw(piece).await;
         // Lets the server's task read what has arrived before more does.
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }
+        while reading && let Ok(count @ 1..) = client.stream().try_read(&mut buf) {
+            replies.extend_from_slice(&buf[..count]);
+        }
     }
-    client.rest().await
+    replies.extend_from_slice(&client.rest().await);
+    replies
 }
 
 /// HELLO's reply holds the connection's id, which differs from one connection to the next.
-fn without_id(replies: &[u8]) -> Vec<u8> {
+pub(crate) fn without_id(replies: &[u8]) -> Vec<u8> {
     let text = replies.to_vec();
     let Some(at) = text.windows(8).position(|window| window == b"$2\r\nid\r\n") else {
         return text;
@@ -74,43 +82,51 @@ async fn a_pipeline_gets_the_same_replies_however_it_is_split() {
     for config in [Config::default(), tiny_config()] {
         let server = TestServer::start(config).await;
         let input = pipeline().concat();
-        let whole = without_id(&send_in_pieces(&server, &[&input]).await);
+        let whole = without_id(&send_in_pieces(&server, &[&input], false).await);
         assert!(whole.starts_with(b"+PONG\r\n+PONG\r\n$5\r\nhello\r\n$0\r\n\r\n$3\r\na b\r\n-ERR"));
         assert!(whole.ends_with(b"$2\r\nme\r\n+OK\r\n"));
 
-        // In two pieces, split at every byte.
-        for at in 1..input.len() {
-            let split = send_in_pieces(&server, &[&input[..at], &input[at..]]).await;
-            assert!(
-                without_id(&split) == whole,
-                "split at {at}:\n  got:      {}\n  expected: {}",
-                escape(&split),
-                escape(&whole)
-            );
-        }
-        // A byte at a time.
-        let bytes: Vec<&[u8]> = input.chunks(1).collect();
-        assert!(without_id(&send_in_pieces(&server, &bytes).await) == whole);
-        // In pieces of every small size, and of random ones.
-        for size in 2..40 {
-            let pieces: Vec<&[u8]> = input.chunks(size).collect();
-            assert!(
-                without_id(&send_in_pieces(&server, &pieces).await) == whole,
-                "{size}"
-            );
-        }
-        let mut random = fastrand::Rng::with_seed(7);
-        for _ in 0..200 {
-            let mut pieces = Vec::new();
-            let mut rest = &input[..];
-            while !rest.is_empty() {
-                let (piece, after) = rest.split_at(random.usize(1..=rest.len().min(120)));
-                pieces.push(piece);
-                rest = after;
+        // Each way of splitting it twice over: by a client that reads nothing until it has
+        // written everything, and by one that reads between its writes.
+        for reading in [false, true] {
+            // In two pieces, split at every byte.
+            for at in 1..input.len() {
+                let pieces = [&input[..at], &input[at..]];
+                let split = send_in_pieces(&server, &pieces, reading).await;
+                assert!(
+                    without_id(&split) == whole,
+                    "split at {at}, reading: {reading}:\n  got:      {}\n  expected: {}",
+                    escape(&split),
+                    escape(&whole)
+                );
             }
-            let lengths: Vec<usize> = pieces.iter().map(|piece| piece.len()).collect();
-            let split = send_in_pieces(&server, &pieces).await;
-            assert!(without_id(&split) == whole, "pieces of {lengths:?}");
+            // A byte at a time.
+            let bytes: Vec<&[u8]> = input.chunks(1).collect();
+            assert!(without_id(&send_in_pieces(&server, &bytes, reading).await) == whole);
+            // In pieces of every small size, and of random ones.
+            for size in 2..40 {
+                let pieces: Vec<&[u8]> = input.chunks(size).collect();
+                assert!(
+                    without_id(&send_in_pieces(&server, &pieces, reading).await) == whole,
+                    "{size}, reading: {reading}"
+                );
+            }
+            let mut random = fastrand::Rng::with_seed(7);
+            for _ in 0..200 {
+                let mut pieces = Vec::new();
+                let mut rest = &input[..];
+                while !rest.is_empty() {
+                    let (piece, after) = rest.split_at(random.usize(1..=rest.len().min(120)));
+                    pieces.push(piece);
+                    rest = after;
+                }
+                let lengths: Vec<usize> = pieces.iter().map(|piece| piece.len()).collect();
+                let split = send_in_pieces(&server, &pieces, reading).await;
+                assert!(
+                    without_id(&split) == whole,
+                    "pieces of {lengths:?}, reading: {reading}"
+                );
+            }
         }
         assert_eq!(server.memory.used(), 0);
     }
@@ -296,59 +312,6 @@ async fn an_unauthenticated_connection_is_held_to_small_requests() {
             .await
             .starts_with(b"-ERR Protocol error: unauth")
     );
-}
-
-#[tokio::test]
-async fn a_client_that_does_not_read_is_not_read_from() {
-    // A megabyte of buffers at most between the two, so the test doesn't depend on how much the
-    // system's sockets hold.
-    let server = TestServer::default().await;
-    let mut client = server.connect().await;
-    let value = pattern(16 * 1024);
-    let mut command = format!("*2\r\n$4\r\nECHO\r\n${}\r\n", value.len()).into_bytes();
-    command.extend_from_slice(&value);
-    command.extend_from_slice(b"\r\n");
-    const COMMANDS: usize = 4000;
-
-    let (mut read, mut write) = client.stream().split();
-    let sent = std::sync::atomic::AtomicUsize::new(0);
-    let writing = async {
-        for _ in 0..COMMANDS {
-            write.write_all(&command).await.unwrap();
-            sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    };
-    let reading = async {
-        // Read nothing for a while. The server's replies fill the socket, and it stops taking
-        // commands: most of the 64 MB hasn't been accepted, and hasn't been buffered anywhere.
-        let mut stalled_at = 0;
-        for _ in 0..200 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let now = sent.load(std::sync::atomic::Ordering::Relaxed);
-            if now == stalled_at && now > 0 {
-                break;
-            }
-            stalled_at = now;
-        }
-        assert!(
-            stalled_at < COMMANDS / 2,
-            "the server took {stalled_at} commands unread"
-        );
-        // Nothing is counted for it either: these replies are held nowhere but the sockets.
-        assert_eq!(server.memory.used(), 0);
-
-        // Then read, and everything arrives, in order.
-        let mut reply = vec![0; command.len() - 14];
-        for i in 0..COMMANDS {
-            read.read_exact(&mut reply).await.unwrap();
-            assert!(
-                reply.ends_with(b"\r\n")
-                    && reply[reply.len() - 2 - value.len()..].starts_with(&value),
-                "reply {i}"
-            );
-        }
-    };
-    tokio::join!(writing, reading);
 }
 
 /// What `CLIENT LIST` says of `id`'s read buffer: how much it holds and how much room it has.

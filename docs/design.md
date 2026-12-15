@@ -48,7 +48,8 @@ These are what make goal 3 true. Review every change against them.
    the bytes of a small argument (at most the large-argument threshold) plus a chunk or two.
    Freeing counts too: a value removed under a lock is dropped after the lock is released.
 3. **A large value is never buffered whole outside the store.** It goes from the socket into
-   chunks and from chunks to the socket. The connection's read and write buffers stay small.
+   chunks and from chunks to the socket. The connection's read buffer stays small, and a reply
+   that waits to be sent holds a large value as a reader of its chunks, never as a copy.
 4. **Memory is counted when allocated and uncounted when freed**, by the thing that owns the
    allocation, so `used` can't drift from the truth.
 5. **Replies and errors match Redis byte for byte** wherever vapor implements the command. When
@@ -605,11 +606,21 @@ loop:
     Arg           -> keep it
     LargeArg      -> accept or refuse it (below), then stream or discard its bytes
   on a whole command -> dispatch, queue the reply
-  nothing left to decode -> flush replies, then read more from the socket
+  nothing left to decode -> wait for more from the socket, sending the queued replies meanwhile
 ```
 
-Flushing only when the buffer has nothing left to decode means a pipeline of a thousand commands
-is answered in a few writes.
+Writing only when the buffer has nothing left to decode, or when 64 KiB of replies have
+collected, means a pipeline of a thousand commands is answered in a few writes.
+
+**Never waiting for the client to read.** A connection waits on its socket in one place
+(`Connection::receive`), and there it waits for both directions at once: for input to arrive, and
+for room to send what's queued. It never waits to write alone. A client may write a whole
+pipeline before it reads the first reply (redis-py and go-redis do, and so does Valkey's test
+suite, with 100,000 commands), and while it's writing it reads nothing: a server that stopped
+reading until its replies were taken would wait for that client for ever, and the client for it.
+So the replies the socket won't take stay queued, in order (see [Replies](#replies-1)), and the
+connection goes on reading and running commands. The same holds for each thing it reads: more
+commands, the bytes of a large argument, the bytes of one it's throwing away.
 
 **Accepting a large argument.** By the time one arrives the command's name is known. It's
 accepted only if all of these hold:
@@ -634,7 +645,7 @@ with args beginning with: ...`), so those errors come out the same as Redis's, w
 whole argument first.
 
 A command with a large argument runs once the two bytes after the argument have arrived too, so
-it never runs before all of it is here. Before the server waits on the socket for a large
+it never runs before all of it is here. While the server waits on the socket for a large
 argument it sends the replies to the commands that came ahead of it, which would otherwise wait
 for the whole upload.
 
@@ -649,9 +660,29 @@ empty again a buffer that grew past four reads' worth is replaced with a fresh o
 command doesn't leave its megabyte with the connection for as long as it stays open.
 
 **Closing.** When the server ends a connection itself (after `QUIT`, or input that isn't the
-protocol) it stops sending, then reads and throws away what the client still sends, for a second
-at most, before closing. Closing a socket with input still waiting resets the connection, and a
-reset can overtake the last reply.
+protocol) it runs nothing more, and first sends what's queued, the last reply included. What the
+client sends meanwhile is read and thrown away, up to 1 GiB (Redis's
+`client-query-buffer-limit`, which is what Redis reads from a client in that state): a client in
+the middle of writing a pipeline won't read until it has written it. Then the server stops
+sending, and reads and throws away what the client still sends, for a second at most, before
+closing. Closing a socket with input still waiting resets the connection, and a reset can
+overtake the last reply.
+
+A client that finishes sending (it closes its half of the connection) is sent the replies that
+are still queued for it before the server closes its own half.
+
+**Taking turns.** A connection that waits for its socket gives up its thread, and most do after
+every command. One that's moving a large value or working through a long pipeline doesn't have
+to wait: there's always more to read, or room to write. Left alone it would keep its thread
+until tokio's own budget stopped it, tens of megabytes later, and a thread that's running a task
+isn't looking at its sockets, so a small command that arrives on another connection meanwhile
+isn't even noticed. So such a connection gives way (`tokio::task::yield_now`, which sends the
+thread to look for input and other work before it comes back) each time it has read and written
+1 MiB, and each time it has run 256 commands. Both counts start again whenever it does have to
+wait, so a connection that takes turns anyway is never made to.
+[benchmarks.md](benchmarks.md#where-the-time-goes) has how the two numbers were chosen: what
+they're worth to a small command that arrives during a large transfer or a deep pipeline, and
+what they cost the transfer and the pipeline.
 
 Arguments are `Arg::Inline(Bytes)` or `Arg::Large(Blob)`. An inline argument that's stored is
 copied into the store (`Blob::from_slice`), never kept as a slice of the read buffer, which would
@@ -743,19 +774,71 @@ and returns a `Reply`. It can't await, so it can't hold a lock across one (rule 
 ### Replies
 
 `Reply` is a small tree: simple string, error, integer, bulk (`Bytes`), blob (`BlobReader`), null,
-array, map, set, and so on. The connection writes it with `vapor_resp::encode`, picking the
-RESP2 or RESP3 form per connection. A blob reply is written as its header, then the reader's
-chunks with vectored writes, then `CRLF`. A blob small enough to fit the write buffer is copied
-into it instead, so a pipeline of small `GET`s is still one write.
+array, map, set, and so on. The connection encodes it with `vapor_resp::encode`, picking the
+RESP2 or RESP3 form per connection.
 
 The handler has returned and released its locks before any of this happens. A reply holds
 `BlobReader`s, never a guard.
 
-The write buffer is flushed when it passes a high-water mark (64 KiB), and a connection doesn't
-read its next command until then, so a client that sends without reading can't grow it without
-bound. A blob is copied into the write buffer if it's at most 16 KiB.
-
 `Reply::Nothing` writes nothing at all, for `SHUTDOWN`, whose client gets no reply.
+
+**The queue.** What a connection has still to send is its `Output` (`reply.rs`): a buffer the
+newest replies are encoded into, and ahead of it a queue of pieces, each either a block of older
+replies' bytes or a `BlobReader`. A blob of at most 16 KiB is copied into the buffer, so a
+pipeline of small `GET`s is still one write. A longer one is queued as its reader, between the
+bytes that go before it and the ones that follow, and goes to the socket from its chunks: rule 3
+holds however many replies wait, because a hundred replies that read one value are a hundred
+readers of the same chunks. A reader lets go of each chunk as the write passes it, so a value
+whose key is gone is freed as it's sent.
+
+The connection writes from the front with vectored writes of up to 16 pieces, blocks and chunks
+alike, and each reply goes out whole and in order. It writes when it has nothing left to decode,
+and when the buffer passes 64 KiB. If the socket takes everything, that's all there is to it. If
+it doesn't, what's left in the buffer is moved into the queue as a block, so that what has been
+sent is freed a block at a time rather than held in one allocation that only grows, and the
+connection goes on reading (see [Reading a command](#reading-a-command)). The block is a copy
+exactly as long as the replies in it, so the queue holds what `omem` says it does and little
+more (a 226 MB queue was measured at 270 MB of the process's memory); cut off the buffer
+instead, each block would keep the buffer's spare room alive with it.
+
+While the socket takes what it's offered the connection writes before it reads more. A client
+that reads its replies as they come therefore has no more queued for it than one read's worth of
+commands makes, and the queue grows only for a client that isn't reading.
+
+**What bounds it.** `client-output-buffer-limit`, which is Redis's setting, with Redis's
+meaning and Redis's default: `normal 0 0 0`, no limit. The alternative to queueing is the two
+sides waiting for each other, so a limit can only be a point at which the client is given up on,
+and Redis's default is to never do that. vapor keeps it for goal 1: a client that works against
+Redis with its defaults has to work against vapor with its own, and a pipeline of a few hundred
+megabytes that Redis buffers would be cut off by any default that protected much. An operator
+who wants the protection sets it, as for Redis.
+
+- A connection with as many bytes queued as the hard limit is closed at once. One that has had
+  as many as the soft limit for the soft limit's seconds on end is closed then. The timer
+  restarts whenever the connection gets back under.
+- What counts is the bytes in the queue: blocks, and readers by the length they have left. The
+  buffer the newest replies are in doesn't, as the 16 KiB each client of Redis has for the same
+  purpose doesn't count there. It's the `omem` of `CLIENT LIST`.
+- **A queued reader counts by its length**, though it copies nothing. It's what Redis would
+  count for the same replies, where they're copies. More to the point, a reader keeps its value's
+  chunks alive after the key is deleted, overwritten or evicted, and those chunks are memory
+  that `maxmemory` can no longer get back. Counting readers is what lets the limit bound that.
+  The consequence is that a limit has to be set above the largest value a client downloads: one
+  `GET` of a 1 GiB value has a gigabyte queued until the client has taken it.
+- The check comes after the socket has been tried, so only what it wouldn't take counts, and
+  it's made whenever the connection writes or waits. A limit set by `CONFIG SET` reaches the
+  connections that are already waiting.
+- The connection is closed without a reply and without lingering, as Redis closes it. The
+  closure is logged as a warning and counted in `INFO`'s
+  `client_output_buffer_limit_disconnections`.
+
+The setting has Redis's three classes of client. Every client of vapor is a `normal` one. The
+limits for `replica` (which `CONFIG GET` calls `slave`, as Redis does) and `pubsub` are kept and
+reported, with Redis's defaults, and apply to nothing.
+
+Queued replies aren't counted against `maxmemory` (see
+[Differences from Redis](#differences-from-redis)). `timeout` closes a client that has stopped
+reading, however much is queued for it, and that's the other way to bound what's held.
 
 ### Connection state
 
@@ -769,9 +852,16 @@ A connection that's open when `CONFIG SET requirepass` sets a password stays aut
 Redis: only connections made afterwards have to give it. `RESET` puts a connection back as a new
 one would be, except for its library name and version, which Redis keeps too.
 
-`CLIENT LIST` prints Redis's fields in Redis's order. The ones about Redis's own buffers that
-vapor has no counterpart for (`argv-mem`, `multi-mem`, `rbs`, `rbp`, `obl`, `oll`, `omem`,
-`tot-mem`) are 0. `qbuf` and `qbuf-free` are the read buffer's. `cmd` is the last command the
+`CLIENT LIST` prints Redis's fields in Redis's order. `qbuf` and `qbuf-free` are the read
+buffer's. The output fields describe the connection's [queue of replies](#replies-1), as it was
+when the connection last wrote or waited: `obl` is the bytes in the buffer the newest replies are
+in, `oll` the pieces queued ahead of it, and `omem` the bytes those pieces have left to send,
+which is what `client-output-buffer-limit` bounds. `tot-mem` is `qbuf`, `qbuf-free`, `obl` and
+`omem` added up. `events` is `rw` while the socket hasn't taken everything and `r` otherwise. In
+Redis `obl` is the part of a fixed 16 KiB buffer in use, `oll` the blocks of its reply list,
+`omem` what those blocks have allocated, and `tot-mem` everything the client holds, so the numbers
+differ, and what they're for is the same. The fields about buffers vapor has no counterpart for
+(`argv-mem`, `multi-mem`, `rbs`, `rbp`) are 0. `cmd` is the last command the
 connection sent, queued or run (`NULL` after one that doesn't exist), and a command `EXEC` runs
 leaves it at `exec`. A connection in `MULTI` has the `x` flag and `multi=` the commands it has
 queued, and keeps both while `EXEC` runs them. One whose watched key has changed has the `d`
@@ -782,8 +872,9 @@ it happens.
 **Limits on connections.** `maxclients` is the most connections open at once: one more gets
 `-ERR max number of clients reached` and is closed, as in Redis. `timeout` closes a connection
 that has neither sent nor been sent anything for that long, without a word, as Redis does. That
-includes a client that stalls in the middle of a command or an upload, or stops reading a
-reply. `CONFIG SET timeout` reaches connections that are already waiting. Accepted sockets get
+includes a client that stalls in the middle of a command or an upload, or stops reading its
+replies, whatever is queued for it. One that's still taking them, however slowly, isn't idle.
+`CONFIG SET timeout` reaches connections that are already waiting. Accepted sockets get
 `TCP_NODELAY`, and keepalive probes every `tcp-keepalive` seconds as Redis sets them up (probes
 a third of that apart, three unanswered and the connection is dropped).
 
@@ -806,6 +897,7 @@ Flags named as Redis names its settings, each also readable from the environment
 | `--tcp-keepalive` | `300` | |
 | `--maxclients` | `10000` | |
 | `--proto-max-bulk-len` | `0` (no limit) | The longest argument accepted: 0, or at least Redis's minimum of `1mb` |
+| `--client-output-buffer-limit` | `normal 0 0 0` (no limit) | `normal <hard> <soft> <seconds>`: when to close a client that isn't taking its replies. See [Replies](#replies-1) |
 | `--loglevel` | `notice` | `debug`, `verbose`, `notice`, `warning`. The log goes to standard error |
 | `--healthcheck` | | Checks a running server and exits: see [Health check](#health-check) |
 
@@ -818,9 +910,10 @@ store would otherwise panic on: no databases, or a chunk size of 0.
 once, and gives a name back as it was asked for.
 
 `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `requirepass`,
-`timeout` and `proto-max-bulk-len` while running, several at once if asked, and all of them or
-none. The first three are the store's own (`Memory::set_limit`, `Store::set_maxmemory_policy`,
-`Store::set_maxmemory_samples`), so there's one copy of each and it's the one the store follows.
+`timeout`, `proto-max-bulk-len` and `client-output-buffer-limit` while running, several at once
+if asked, and all of them or none. The first three are the store's own (`Memory::set_limit`,
+`Store::set_maxmemory_policy`, `Store::set_maxmemory_samples`), so there's one copy of each and
+it's the one the store follows.
 A `maxmemory` below what's held is acted on before the reply, as Redis does: the store makes room
 down to it by the policy (see [Memory limit](#memory-limit)). Values are
 read as Redis reads them (a memory size goes through a port of its `memtoull`, quirks included)
@@ -831,11 +924,17 @@ are refused. `CONFIG SET save ""` and `CONFIG SET appendonly no` are accepted an
 since scripts written for Redis send them to turn persistence off, and anything else for those
 two is refused.
 
+`client-output-buffer-limit` is read the way Redis's `CONFIG SET` reads it, on the command line
+too: words separated by single spaces, four to a class, sizes as `maxmemory` takes them, and the
+seconds as C's `strtoll` reads them into an `int`. A value sets the classes it names and leaves
+the others, and `CONFIG GET` always gives all three.
+
 The sizes that aren't settings live in `Tuning` (`config.rs`): the chunk size and the
-large-argument threshold (1 MiB each), the room a read is given (16 KiB), the write buffer's
-high-water mark (64 KiB), the largest blob copied into the write buffer (16 KiB), and how long a
-shutdown waits for replies in flight (5 s). Tests shrink them so that a few hundred bytes cross
-every boundary.
+large-argument threshold (1 MiB each), the room a read is given (16 KiB), how many bytes of
+replies collect before they're written (64 KiB), the largest blob copied among them (16 KiB),
+how much a connection that hasn't had to wait does before it gives way (1 MiB moved, or 256
+commands run), and how long a shutdown waits for replies in flight (5 s). Tests shrink them so
+that a few hundred bytes cross every boundary.
 
 ### Health check
 
@@ -887,10 +986,11 @@ build reports `0.0.0`.
 On `SIGTERM` or `SIGINT`, or when a client sends `SHUTDOWN`, the server stops accepting
 connections, lets commands in flight finish, and exits with 0. There's nothing to save.
 
-- A connection waiting for its client's next command is closed at once.
-- A command that has arrived is run, and a reply being sent is sent to its end, for up to 5
-  seconds. A client that still hasn't taken its reply by then is cut off.
-- An upload that isn't complete is dropped: its command never arrived.
+- A connection waiting for its client's next command, with nothing left to send it, is closed
+  at once.
+- A command that has arrived is run, and the replies still queued for a connection are sent to
+  the last, for up to 5 seconds. A client that still hasn't taken them by then is cut off.
+- No more input is taken. An upload that isn't complete is dropped: its command never arrived.
 
 `SHUTDOWN` takes Redis's options (`NOSAVE`, `SAVE`, `NOW`, `FORCE`) and does the same whichever
 it's given. Like Redis's, it sends no reply: the connection closes. `SHUTDOWN ABORT` answers
@@ -1193,6 +1293,17 @@ Deliberate ones. Anything else that differs is a bug.
   vapor shows 0 after either. Whether `EXEC` runs is the same.
 - **Queued commands take memory that isn't counted**, but for large values, which are in the
   store's chunks. Redis counts a transaction's queue in `used_memory`, as client memory.
+- **Queued replies take memory that isn't counted** either, and `maxmemory` doesn't see them.
+  Redis counts its clients' output buffers in `used_memory`. A large value in a queued reply is
+  counted, once, as the value it is, for as long as a reply still reads it.
+- **`client-output-buffer-limit` counts bytes waiting, not allocations.** Redis counts what its
+  reply blocks have allocated. vapor counts the bytes queued, and a large value by its length
+  though it isn't copied (see [Replies](#replies-1)), so a client is closed at about the point
+  Redis would close it, not at exactly the same byte. A soft limit of 0 seconds closes a
+  connection as soon as it's reached, where Redis takes up to a second. The limits for `replica`
+  and `pubsub` clients are stored and reported and apply to nothing.
+- **A client that has finished sending still gets its replies.** Redis drops what it hasn't
+  sent yet when a client closes its half of the connection. vapor sends it first.
 - **Expired keys go in deadline order**, not by sampling, and all of them go before anything is
   evicted.
 - **A value someone is downloading isn't evicted**, nor is one two keys share after `COPY`:
@@ -1218,7 +1329,7 @@ Deliberate ones. Anything else that differs is a bug.
 - **Memory numbers differ.** vapor counts its own allocations; `used_memory` won't match Redis's
   for the same data.
 - **`INFO` and `CONFIG` cover a subset** of Redis's fields and settings.
-- **`CONFIG SET` changes fewer settings.** Only the six listed under
+- **`CONFIG SET` changes fewer settings.** Only the seven listed under
   [Configuration](#configuration). `bind`, `port`, `hz`, `tcp-keepalive`, `maxclients` and
   `loglevel`, which Redis can change while it runs, are read once at startup, and setting one is
   refused the way Redis refuses `databases`: `can't set immutable config`. The LFU policies are
@@ -1269,8 +1380,15 @@ Deliberate ones. Anything else that differs is a bug.
   The container the harness starts is tied to the test process by its standard input, and is
   gone when the process is, however it ends.
 - **Connection tests** send the same pipeline whole, split in two at every byte, a byte at a
-  time and in random pieces, and expect the same replies each time, with the real sizes and
-  with tiny ones.
+  time and in random pieces, by a client that reads between its writes and by one that doesn't,
+  and expect the same replies each time, with the real sizes and with tiny ones.
+- **Output tests** (`tests/it/output.rs`) are the tests of a client that doesn't read: pipelines
+  of tens of megabytes each way, several times what two sockets hold between them, written whole
+  before the first reply is read, with small commands, large values in both directions and
+  transactions; reading and writing interleaved at random; the limit, a shutdown and the idle
+  timeout with replies queued. The ones Redis can answer too are differential. One more is of
+  taking turns: a pipeline that never runs dry, on a runtime with one thread, has to let another
+  client's commands in hundreds of times while 16 MB of it goes by.
 - **Slow tests** are `#[ignore]`d with a note saying how to run them, so the default suite stays
   quick: `cargo test -p vapor-server --test it -- --ignored`.
 - **Large-value tests** use small chunk and threshold settings to cross every boundary cheaply,
@@ -1308,21 +1426,14 @@ Deliberate ones. Anything else that differs is a bug.
     vapor exits during the run, and when an entry skips nothing, so the list can't outlive
     the tests it was written for.
 
-  At the pin, 277 tests run and pass. 234 don't run: 191 skipped by the list's groups (data
+  At the pin, 278 tests run and pass. 233 don't run: 190 skipped by the list's groups (data
   types 47, `needs:debug` 30, replication 21, `COMMAND` subcommands 16, bit operations 10,
   `INFO` sections 9, `MONITOR` 8, `CLIENT` subcommands 7, `MOVE` and `SWAPDB` 7, scripting 7,
   settings 7, encoding history 6, `LCS` 5, Valkey's own behaviour 4, persistence 3, ACL users,
-  `HELP` subcommands, pub/sub and pipelining backpressure 1 each), and 43 by Valkey's runner as
-  needing to control the server itself (`external:skip`; a block of tests skipped at once, such
-  as the whole `maxmemory` unit, counts once). On Linux the runner has one more of those, a
-  test only Linux has, so 235. The run takes about half a minute.
-
-  One test is skipped for a question this suite raised rather than a decision already made:
-  `PIPELINING stresser` writes 100,000 commands before reading any reply, and vapor, which
-  stops reading a connection while its replies wait to be written (see
-  [Replies](#replies-1)), and the client, which is still writing, wait for each other for
-  good. Redis buffers the replies instead. redis-py's pipelines do the same with 100,000
-  commands.
+  `HELP` subcommands and pub/sub 1 each), and 43 by Valkey's runner as needing to control the
+  server itself (`external:skip`; a block of tests skipped at once, such as the whole
+  `maxmemory` unit, counts once). On Linux the runner has one more of those, a test only Linux
+  has, so 234. The run takes about half a minute.
 
   *Clients* (`tests/clients/`). ioredis (Node), redis-py (Python) and go-redis (Go), each a
   small program in its own directory with its versions pinned (`package-lock.json`,
@@ -1330,10 +1441,11 @@ Deliberate ones. Anything else that differs is a bug.
   `VAPOR_BIN`), starts it, runs each program with `VAPOR_ADDR` set, and stops it. Each program
   checks, over RESP2 and RESP3: the handshake with and without a password and with a wrong one,
   binary-safe round trips, a 32 MiB value whole and in parts (`APPEND` up, `GETRANGE` down,
-  compared by hash), expiry, pipelines, `MGET`/`MSET`, `SCAN` through the library's own
-  iterator, `DEL`/`UNLINK`/`EXISTS`, `MULTI`/`EXEC` through its transaction API, a `WATCH`
-  retry loop that another connection forces to retry once, and the library's way to send any
-  command. All three send `CLIENT SETINFO` while connecting, and on RESP3 `CLIENT
+  compared by hash), expiry, pipelines (one of 80,000 commands and 43 MB each way, which
+  redis-py and go-redis write whole before they read a reply), `MGET`/`MSET`, `SCAN` through
+  the library's own iterator, `DEL`/`UNLINK`/`EXISTS`, `MULTI`/`EXEC` through its transaction
+  API, a `WATCH` retry loop that another connection forces to retry once, and the library's way
+  to send any command. All three send `CLIENT SETINFO` while connecting, and on RESP3 `CLIENT
   MAINT_NOTIFICATIONS ON moving-endpoint-type internal-ip`, which vapor refuses as Redis 7.4
   does (`unknown subcommand`); the libraries carry on.
 - **Generated documents.** `docs/commands.md` is generated from the command table, and the

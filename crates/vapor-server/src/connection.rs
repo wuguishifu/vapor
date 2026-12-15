@@ -2,34 +2,51 @@
 //!
 //! This is where the two rules about large values are kept on the network side. A value on its
 //! way in goes from the socket straight into the store's chunks, and a value on its way out
-//! goes from the chunks straight to the socket. The read and write buffers hold everything
-//! else, and stay small.
+//! goes from the chunks straight to the socket. The read buffer holds everything else that
+//! arrives, and stays small.
+//!
+//! It's also where a connection is kept from ever waiting for its client to read. A client may
+//! write a whole pipeline before it reads the first reply, and while it's writing it reads
+//! nothing: a server that waited to write to it would wait for ever, and so would the client.
+//! So a reply the socket won't take yet stays queued, in order, and the connection goes on
+//! reading and running commands. Every wait on the socket is a wait on both directions: for
+//! input while the queue is written ([`Connection::receive`]), or for the queue to empty while
+//! input is thrown away ([`Connection::drain`]).
 
-use std::future::Future;
+use std::convert::Infallible;
 use std::io::{self, IoSlice};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tracing::debug;
+use tokio::task::coop::has_budget_remaining;
+use tokio::time::Instant;
+use tracing::{debug, warn};
 use vapor_resp::{Limits, RequestDecoder, RequestEvent};
 use vapor_store::{BlobWriter, Reservation};
 
 use crate::client::{Client, ClientEntry};
 use crate::command::registry::{self, Lookup};
 use crate::command::{Arg, Flags};
+use crate::config::Tuning;
 use crate::dispatch::{self, Refusal};
-use crate::reply::{self, Streamed};
+use crate::reply::Output;
 use crate::server::Shared;
 
 /// How much of a refused argument is kept: what Redis shows of one in an error message.
 const REFUSED_ARG_SHOWN: usize = 128;
 
-/// How many chunks of a value one write is offered at once.
+/// How many pieces of what's waiting one write is offered at once: blocks of replies, and
+/// chunks of values.
 const MAX_WRITE_SLICES: usize = 16;
+
+/// How much a connection that's being closed reads and throws away while its last replies wait
+/// for the socket. Redis in the same state reads as much as its `client-query-buffer-limit`
+/// allows, which is this by default, and then gives up on the client.
+const DISCARDED_WHILE_CLOSING: u64 = 1024 * 1024 * 1024;
 
 pub(crate) struct Connection {
     stream: TcpStream,
@@ -42,14 +59,14 @@ pub(crate) struct Connection {
     /// The most room `read_buf` has had since it was last replaced.
     read_peak: usize,
     /// Replies that haven't been written yet.
-    write_buf: BytesMut,
+    out: Outbound,
+    /// How much the connection has done since it last waited, or let the others go first.
+    pace: Pace,
     /// The arguments read so far of the command that's arriving, out of `expected`.
     args: Vec<Arg>,
     expected: usize,
     /// Set if one of those arguments was too long to buffer and wasn't taken into the store.
     refusal: Option<Refusal>,
-    /// The values in the reply being written that are too long to copy into `write_buf`.
-    streamed: Vec<Streamed>,
 }
 
 /// How a connection came to its end.
@@ -58,6 +75,25 @@ enum End {
     Gone,
     /// The server is closing it, having sent a last reply.
     Closed,
+    /// It had this many bytes of replies waiting, which is more than
+    /// `client-output-buffer-limit` allows.
+    OverLimit(u64),
+    /// Its socket failed.
+    Lost(io::Error),
+}
+
+impl From<io::Error> for End {
+    fn from(error: io::Error) -> End {
+        End::Lost(error)
+    }
+}
+
+/// Where a read from the socket puts what it reads.
+enum Dest<'a> {
+    /// In the read buffer, to be decoded.
+    Buffer,
+    /// In a chunk of the value that's arriving.
+    Chunk(&'a mut [u8]),
 }
 
 /// Takes a connection off the server's list when its task ends, however it ends.
@@ -80,46 +116,64 @@ impl Connection {
         entry: Arc<ClientEntry>,
         authenticated: bool,
     ) -> Connection {
-        let read_buffer = server.config.tuning.read_buffer;
+        let tuning = &server.config.tuning;
         let mut connection = Connection {
             stream,
             client: Client::new(Arc::clone(&entry), authenticated),
             entry,
             decoder: RequestDecoder::new(Limits::DEFAULT),
-            read_buf: BytesMut::with_capacity(read_buffer),
-            read_peak: read_buffer,
-            write_buf: BytesMut::new(),
+            read_buf: BytesMut::with_capacity(tuning.read_buffer),
+            read_peak: tuning.read_buffer,
+            out: Outbound {
+                output: Output::new(tuning.write_buffer_high_water),
+                over_soft_since: None,
+            },
+            pace: Pace::new(tuning),
             args: Vec::new(),
             expected: 0,
             refusal: None,
-            streamed: Vec::new(),
             server,
         };
         connection.decoder.set_limits(connection.limits());
         connection
     }
 
-    /// Serves the client until it goes away, is closed for being idle, or the server stops.
+    /// Serves the client until it goes away, is closed for being idle or for not taking its
+    /// replies, or the server stops.
     pub(crate) async fn run(mut self) {
         let id = self.entry.id;
         let _listed = Listed {
             server: Arc::clone(&self.server),
             id,
         };
-        match self.serve().await {
-            Ok(End::Gone) => debug!(id, "connection closed"),
-            Ok(End::Closed) => {
+        let Err(end) = self.serve().await;
+        match end {
+            End::Gone => debug!(id, "connection closed"),
+            End::Closed => {
                 debug!(id, "closing the connection");
                 self.linger().await;
             }
-            Err(error) => debug!(id, %error, "connection lost"),
+            End::OverLimit(queued) => {
+                // Said as loudly as Redis says it: a client was cut off with replies unsent,
+                // and whoever runs the server should hear of it.
+                warn!(
+                    id,
+                    queued,
+                    "closed a connection: its unsent replies passed the output buffer limit"
+                );
+                let stats = &self.server.stats;
+                stats
+                    .output_limit_disconnections
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            End::Lost(error) => debug!(id, %error, "connection lost"),
         }
     }
 
-    async fn serve(&mut self) -> io::Result<End> {
+    async fn serve(&mut self) -> Result<Infallible, End> {
         loop {
-            // Run every command the buffer holds before writing anything, so a pipeline of a
-            // thousand commands is answered in a few writes.
+            // Run every command the buffer holds before going back to the socket, so a pipeline
+            // of a thousand commands is answered in a few writes.
             loop {
                 let event = match self.decoder.decode(&mut self.read_buf) {
                     Ok(Some(event)) => event,
@@ -128,45 +182,55 @@ impl Connection {
                         // Redis's reply, after the replies to whatever came before, and then
                         // the connection is closed: there's no telling where the next command
                         // starts.
-                        error.write_reply(&mut self.write_buf);
+                        self.out.output.push_with(|out| error.write_reply(out));
                         self.entry.count_error_reply();
-                        self.flush().await?;
-                        return Ok(End::Closed);
+                        return Err(self.close().await);
                     }
                 };
                 match event {
                     RequestEvent::Start { argc } => self.expected = argc,
                     RequestEvent::Arg(arg) => self.args.push(Arg::Inline(arg)),
-                    RequestEvent::LargeArg { len } => {
-                        if !self.large_arg(len).await? {
-                            return Ok(End::Gone);
-                        }
-                    }
+                    RequestEvent::LargeArg { len } => self.large_arg(len).await?,
                 }
                 if self.expected != 0 && self.args.len() == self.expected {
-                    self.execute().await?;
+                    self.execute();
                     if self.client.is_closing() {
-                        self.flush().await?;
-                        return Ok(End::Closed);
+                        return Err(self.close().await);
                     }
-                    // A client that sends without reading can't make the write buffer grow
-                    // without bound: past the mark, nothing more runs until it's written.
-                    if self.write_buf.len() >= self.server.config.tuning.write_buffer_high_water {
-                        self.flush().await?;
+                    if self.out.output.is_high() {
+                        self.relieve()?;
                     }
+                    // A pipeline that never runs dry never has to wait for its socket. It
+                    // lets the other connections go first every so many commands.
+                    self.pace.ran_command();
+                    self.pace.give_way().await;
                 }
             }
-            self.flush().await?;
-            if !self.fill().await? {
-                return Ok(End::Gone);
-            }
+            self.fill().await?;
             // Another connection's CONFIG SET may have changed what this one may send.
             self.refresh_limits();
         }
     }
 
     /// Ends a connection the server is closing itself (after `QUIT`, or input that isn't the
-    /// protocol) so that its last reply arrives.
+    /// protocol): sends what's waiting, the last reply included.
+    async fn close(&mut self) -> End {
+        match self.drain().await {
+            Ok(()) => End::Closed,
+            Err(end) => end,
+        }
+    }
+
+    /// Ends a connection that will get no more input, because its client has finished sending
+    /// or the server is stopping. The replies to what did arrive are still sent.
+    async fn hang_up(&mut self) -> End {
+        match self.drain().await {
+            Ok(()) => End::Gone,
+            Err(end) => end,
+        }
+    }
+
+    /// Lets a connection the server has closed itself go so that its last reply arrives.
     ///
     /// Closing a socket that still has input waiting resets the connection, and a reset can
     /// overtake the reply. So the server says it's done sending, and then reads and throws away
@@ -174,7 +238,11 @@ impl Connection {
     async fn linger(&mut self) {
         const PATIENCE: Duration = Duration::from_secs(1);
         const DISCARDED_AT_MOST: usize = 1024 * 1024;
-        if self.server.is_stopping() || self.stream.shutdown().await.is_err() {
+        if self.server.is_stopping()
+            || tokio::io::AsyncWriteExt::shutdown(&mut self.stream)
+                .await
+                .is_err()
+        {
             return;
         }
         let patience = tokio::time::sleep(PATIENCE);
@@ -198,36 +266,48 @@ impl Connection {
     }
 
     /// Runs the command that has just arrived and queues its reply.
-    async fn execute(&mut self) -> io::Result<()> {
+    fn execute(&mut self) {
         let args = std::mem::take(&mut self.args);
         let refusal = self.refusal.take();
         self.expected = 0;
 
-        // The handler runs here, start to finish, with no await: whatever locks it takes are
-        // released before anything is written. Dispatch counts the command and its errors for
-        // `INFO` as Redis does, which isn't one of each per command that arrives: a refused
-        // command isn't counted as run, and `EXEC` counts each command it runs.
+        // The handler runs here, start to finish: whatever locks it takes are released before
+        // any of its reply is written. Dispatch counts the command and its errors for `INFO`
+        // as Redis does, which isn't one of each per command that arrives: a refused command
+        // isn't counted as run, and `EXEC` counts each command it runs.
         let reply = dispatch::dispatch(&self.server, &mut self.client, &args, refusal);
 
-        reply::encode_reply(
+        // A value in the reply too long to copy is queued as a reader of its chunks, and goes
+        // to the socket from them when its turn comes.
+        self.out.output.push(
             reply,
             self.client.protocol(),
             self.server.config.tuning.inline_blob_max,
-            &mut self.write_buf,
-            &mut self.streamed,
         );
 
-        // Let go of the arguments before a long reply is written. A value that was only an
-        // argument (ECHO's) is then held by the reply alone, which frees it as it's sent.
+        // Let go of the arguments now. A value that was only an argument (ECHO's) is then held
+        // by the reply alone, which frees it as it's sent.
         self.args = args;
         self.args.clear();
-        if !self.streamed.is_empty() {
-            self.write_streamed().await?;
-        }
 
         // The command may have changed what the next one is allowed to be: AUTH lifts the
         // limits on an unauthenticated connection, and CONFIG SET can change them for all.
         self.refresh_limits();
+    }
+
+    /// Makes room in the buffer the newest replies are in, which is full: gives the socket what
+    /// it will take, and queues the rest.
+    ///
+    /// Nothing waits here. A client that's reading gets its replies as they're made and the
+    /// queue stays empty. For one that isn't, the queue grows, and this is where it's held to
+    /// `client-output-buffer-limit`: after the socket has been tried, so that only what it
+    /// wouldn't take counts.
+    fn relieve(&mut self) -> Result<(), End> {
+        let (server, entry) = (&*self.server, &*self.entry);
+        let written = self.out.write(&self.stream, server, entry)?;
+        self.pace.moved(written);
+        self.out.output.seal();
+        self.out.check(server, entry)?;
         Ok(())
     }
 
@@ -257,14 +337,12 @@ impl Connection {
 
     /// Takes the `len` bytes of an argument too long to buffer: into the store if the command
     /// takes a value there, and nowhere otherwise. Either way exactly `len` bytes are consumed,
-    /// so the connection stays in step. Returns whether the connection is still open.
-    async fn large_arg(&mut self, len: u64) -> io::Result<bool> {
-        // The rest of the argument may be a long time coming. The replies to the commands that
-        // came before it in the same read shouldn't wait for it.
-        let whole = (self.read_buf.len() as u64).saturating_sub(2) >= len;
-        if !whole && !self.write_buf.is_empty() {
-            self.flush().await?;
-        }
+    /// so the connection stays in step.
+    ///
+    /// The rest of the argument may be a long time coming. The replies to the commands that
+    /// came before it don't wait for it: each wait for more of it sends what the socket takes
+    /// of them.
+    async fn large_arg(&mut self, len: u64) -> Result<(), End> {
         match self.admit(len) {
             Ok(reservation) => {
                 let mut writer = BlobWriter::new(self.server.memory(), reservation, len);
@@ -276,27 +354,21 @@ impl Connection {
                 // between. A read is never offered more room than the value has left, so it
                 // can't take bytes that belong to what follows.
                 while writer.remaining() > 0 {
-                    if self.server.is_stopping() {
-                        return Ok(false);
-                    }
-                    let read = self.stream.read(writer.buf());
-                    match patiently(&self.server, &self.entry, Wait::ForInput, read).await? {
-                        // The client is gone, or has stalled. Dropping the writer frees what
-                        // had arrived and gives the reservation back.
-                        None | Some(0) => return Ok(false),
-                        Some(n) => {
-                            writer.advance(n);
-                            self.entry.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                            self.entry.touch(self.server.uptime_ms());
+                    match self.receive(Dest::Chunk(writer.buf())).await? {
+                        Some(n) => writer.advance(n),
+                        None => {
+                            // The upload will never be whole, so its command never arrived.
+                            // Dropping the writer frees what had come of it and gives the
+                            // reservation back, before what's waiting is sent.
+                            drop(writer);
+                            return Err(self.hang_up().await);
                         }
                     }
                 }
                 self.args.push(Arg::Large(writer.finish()));
             }
             Err(refusal) => {
-                let Some(shown) = self.discard(len).await? else {
-                    return Ok(false);
-                };
+                let shown = self.discard(len).await?;
                 self.args.push(Arg::Inline(shown));
                 self.refusal.get_or_insert(refusal);
             }
@@ -305,11 +377,9 @@ impl Connection {
         // takes them next; waiting for them now means a command never runs before all of it
         // has arrived.
         while self.read_buf.len() < 2 {
-            if !self.fill().await? {
-                return Ok(false);
-            }
+            self.fill().await?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Decides whether the large argument arriving now is accepted, and reserves its room in
@@ -348,8 +418,8 @@ impl Connection {
     }
 
     /// Reads `len` bytes of an argument and throws them away, but for the first few, which an
-    /// error message may show. `None` if the connection ended first.
-    async fn discard(&mut self, len: u64) -> io::Result<Option<Bytes>> {
+    /// error message may show.
+    async fn discard(&mut self, len: u64) -> Result<Bytes, End> {
         let mut shown = Vec::new();
         let mut left = len;
         loop {
@@ -359,90 +429,326 @@ impl Connection {
             self.read_buf.advance(available);
             left -= available as u64;
             if left == 0 {
-                return Ok(Some(Bytes::from(shown)));
+                return Ok(Bytes::from(shown));
             }
-            if !self.fill().await? {
-                return Ok(None);
-            }
+            self.fill().await?;
         }
     }
 
-    /// Reads more input into the read buffer. `false` means the connection is over: the client
-    /// closed it or sat idle too long, or the server is stopping.
-    async fn fill(&mut self) -> io::Result<bool> {
-        if self.server.is_stopping() {
-            return Ok(false);
-        }
+    /// Reads more input into the read buffer.
+    async fn fill(&mut self) -> Result<(), End> {
         let room = self.server.config.tuning.read_buffer;
         make_room(&mut self.read_buf, &mut self.read_peak, room);
         self.entry
             .set_read_buffer(self.read_buf.len(), self.read_peak - self.read_buf.len());
-        let read = self.stream.read_buf(&mut self.read_buf);
-        match patiently(&self.server, &self.entry, Wait::ForInput, read).await? {
-            None | Some(0) => Ok(false),
-            Some(n) => {
-                self.entry.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                self.entry.touch(self.server.uptime_ms());
-                Ok(true)
-            }
+        match self.receive(Dest::Buffer).await? {
+            Some(_) => Ok(()),
+            None => Err(self.hang_up().await),
         }
     }
 
-    /// Writes every reply in the write buffer.
-    async fn flush(&mut self) -> io::Result<()> {
-        if !self.write_buf.is_empty() {
-            let write = self.stream.write_all(&self.write_buf);
-            patiently(&self.server, &self.entry, Wait::ForOutput, write)
-                .await?
-                .ok_or(io::ErrorKind::TimedOut)?;
-            self.entry
-                .bytes_out
-                .fetch_add(self.write_buf.len() as u64, Ordering::Relaxed);
-            self.entry.touch(self.server.uptime_ms());
-            self.write_buf.clear();
-            let high_water = self.server.config.tuning.write_buffer_high_water;
-            if self.write_buf.capacity() > high_water.saturating_mul(4) {
-                // One long reply made the buffer grow. Don't keep it that way.
-                self.write_buf = BytesMut::new();
+    /// Waits for input and reads it into `dest`, and meanwhile gives the socket what it will
+    /// take of the replies that are waiting. Returns how many bytes arrived, or `None` if no
+    /// more will be taken: the client has finished sending, or the server is stopping.
+    ///
+    /// This is the one place a connection waits for its client while it's serving it, and it
+    /// waits for either direction. A reply the socket won't take doesn't hold up the next
+    /// command, and an upload or a command that's slow to arrive doesn't hold up a reply.
+    async fn receive(&mut self, dest: Dest<'_>) -> Result<Option<usize>, End> {
+        let Connection {
+            stream,
+            read_buf,
+            out,
+            pace,
+            server,
+            entry,
+            ..
+        } = self;
+        let (server, entry): (&Shared, &ClientEntry) = (server, entry);
+        let (mut reader, writer) = stream.split();
+        let stream: &TcpStream = writer.as_ref();
+        // One read, polled across every turn of the loop until it has read something.
+        let read = async {
+            match dest {
+                Dest::Buffer => reader.read_buf(read_buf).await,
+                Dest::Chunk(chunk) => reader.read(chunk).await,
             }
+        };
+        tokio::pin!(read);
+        loop {
+            // A connection that's moving a large value never has to wait either: the socket
+            // has more for it, or room for more, every time it looks. This is where it lets
+            // the others go first, every so many bytes.
+            pace.give_way().await;
+            // A server that's stopping takes no more input: what hasn't arrived by now is
+            // dropped, a command or an upload.
+            if server.is_stopping() {
+                return Ok(None);
+            }
+            let written = out.write(stream, server, entry)?;
+            pace.moved(written);
+            let soft_deadline = out.check(server, entry)?;
+            if written > 0 && !out.output.is_empty() {
+                // The socket hasn't refused anything yet, so what's waiting goes before more
+                // is read. A client that takes its replies as they come never has more queued
+                // for it than one read's worth of commands makes: the queue grows only for a
+                // client that isn't reading, where the choice is that or waiting for ever.
+                continue;
+            }
+            // Read each time round: CONFIG SET can change the timeout while this waits, and
+            // wakes the connection so that it looks. Idle time is counted from the last byte
+            // either way, so a timeout set on a connection that has been quiet for longer
+            // closes it at once. A client that stops reading its replies is as idle as one
+            // that stops sending, and holds more.
+            let idle_deadline = idle_deadline(server, entry);
+            let unsent = !out.output.is_empty();
+            let wait = async {
+                tokio::select! {
+                    biased;
+                    read = &mut read => read.map(Some).map_err(End::from),
+                    writable = stream.writable(), if unsent => match writable {
+                        Ok(()) => Ok(None),
+                        Err(error) => Err(End::from(error)),
+                    },
+                    () = entry.wake.notified() => Ok(None),
+                    () = until(idle_deadline) => Err(End::Gone),
+                    () = until(soft_deadline) => Ok(None),
+                }
+            };
+            let Some(count) = pace.through(wait).await? else {
+                continue;
+            };
+            if count == 0 {
+                return Ok(None);
+            }
+            entry.bytes_in.fetch_add(count as u64, Ordering::Relaxed);
+            entry.touch(server.uptime_ms());
+            pace.moved(count);
+            return Ok(Some(count));
         }
-        Ok(())
     }
 
-    /// Writes the reply that was just encoded, as far as its last streamed value. For each:
-    /// what precedes it in the write buffer (earlier replies, then its own header), and then
-    /// the value itself from the store's chunks, a few of them per write.
-    async fn write_streamed(&mut self) -> io::Result<()> {
-        let mut written = 0;
-        for Streamed { at, mut reader } in self.streamed.drain(..) {
-            let mut before = &self.write_buf[written..at];
-            while !before.is_empty() || reader.has_remaining() {
-                let mut slices = [IoSlice::new(&[]); MAX_WRITE_SLICES];
-                let mut count = 0;
-                if !before.is_empty() {
-                    slices[0] = IoSlice::new(before);
-                    count = 1;
-                }
-                count += reader.chunks_vectored(&mut slices[count..]);
-                let write = self.stream.write_vectored(&slices[..count]);
-                let n = patiently(&self.server, &self.entry, Wait::ForOutput, write)
-                    .await?
-                    .ok_or(io::ErrorKind::TimedOut)?;
-                if n == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-                let from_buffer = n.min(before.len());
-                before = &before[from_buffer..];
-                // Advancing lets go of each chunk as it's finished, so a value that's no
-                // longer stored is freed as it goes out.
-                reader.advance(n - from_buffer);
-                self.entry.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
-                self.entry.touch(self.server.uptime_ms());
+    /// Sends everything that's waiting, for a connection that takes no more commands: the
+    /// server is closing it, its client has finished sending, or the server is stopping.
+    ///
+    /// What the client still sends is read and thrown away meanwhile. A client in the middle
+    /// of writing a pipeline starts to read only once it has written all of it, so a server
+    /// that stopped reading here would leave each side waiting for the other.
+    ///
+    /// A server that's stopping doesn't cut this short: a reply in flight is finished, for as
+    /// long as the server waits for its connections.
+    async fn drain(&mut self) -> Result<(), End> {
+        let room = self.server.config.tuning.read_buffer;
+        let Connection {
+            stream,
+            read_buf,
+            out,
+            pace,
+            server,
+            entry,
+            ..
+        } = self;
+        let (server, entry): (&Shared, &ClientEntry) = (server, entry);
+        let (mut reader, writer) = stream.split();
+        let stream: &TcpStream = writer.as_ref();
+        // Whether the client may still be sending.
+        let mut sending = true;
+        let mut discarded: u64 = 0;
+        loop {
+            pace.give_way().await;
+            let written = out.write(stream, server, entry)?;
+            pace.moved(written);
+            let soft_deadline = out.check(server, entry)?;
+            if out.output.is_empty() {
+                return Ok(());
             }
-            written = at;
+            if written > 0 {
+                continue;
+            }
+            let idle_deadline = idle_deadline(server, entry);
+            // Nothing in the read buffer is wanted any more. It's where what's thrown away
+            // is read to.
+            read_buf.clear();
+            read_buf.reserve(room);
+            tokio::select! {
+                biased;
+                writable = stream.writable() => writable?,
+                read = reader.read_buf(read_buf), if sending => match read? {
+                    0 => sending = false,
+                    n => {
+                        entry.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                        entry.touch(server.uptime_ms());
+                        pace.moved(n);
+                        discarded += n as u64;
+                        if discarded > DISCARDED_WHILE_CLOSING {
+                            return Err(End::Gone);
+                        }
+                    }
+                },
+                () = entry.wake.notified() => {}
+                () = until(idle_deadline) => return Err(End::Gone),
+                () = until(soft_deadline) => {}
+            }
         }
-        self.write_buf.advance(written);
-        Ok(())
+    }
+}
+
+/// What a connection has still to send, and the watch kept on how much that is.
+struct Outbound {
+    output: Output,
+    /// Since when `output` has held as much as the soft limit of `client-output-buffer-limit`
+    /// allows, if it does now.
+    over_soft_since: Option<Instant>,
+}
+
+impl Outbound {
+    /// Gives the socket what it will take right now of what's waiting, in one write, and
+    /// doesn't wait for it to take more. Returns how many bytes it took: none if nothing was
+    /// waiting, or if the socket is full. Only a write it refuses outright says it's full, as
+    /// far as the runtime knows, so after one it took it's worth offering it more.
+    ///
+    /// A value goes from its chunks, a few of them per write. Advancing past a chunk lets go
+    /// of it, so a value that's no longer stored is freed as it goes out.
+    fn write(
+        &mut self,
+        stream: &TcpStream,
+        server: &Shared,
+        entry: &ClientEntry,
+    ) -> io::Result<usize> {
+        if self.output.is_empty() {
+            return Ok(0);
+        }
+        let mut slices = [IoSlice::new(&[]); MAX_WRITE_SLICES];
+        let count = self.output.chunks_vectored(&mut slices);
+        match stream.try_write_vectored(&slices[..count]) {
+            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => {
+                self.output.advance(written);
+                entry.bytes_out.fetch_add(written as u64, Ordering::Relaxed);
+                entry.touch(server.uptime_ms());
+                Ok(written)
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Notes what's waiting, for `CLIENT LIST`, and holds it to `client-output-buffer-limit`.
+    ///
+    /// `Err` if the connection has to be closed for it: as much is queued as the hard limit
+    /// allows, or as much as the soft limit allows has been for its seconds on end. Otherwise
+    /// the time at which those seconds will be up, if they're running.
+    ///
+    /// Called after the socket has been tried, so what it took doesn't count.
+    fn check(&mut self, server: &Shared, entry: &ClientEntry) -> Result<Option<Instant>, End> {
+        let queued = self.output.queued();
+        entry.set_output(self.output.unsealed(), self.output.pieces(), queued);
+        let Some(limit) = server.settings.output_buffer_limit() else {
+            self.over_soft_since = None;
+            return Ok(None);
+        };
+        if limit.hard != 0 && queued >= limit.hard {
+            return Err(End::OverLimit(queued));
+        }
+        if limit.soft == 0 || queued < limit.soft {
+            self.over_soft_since = None;
+            return Ok(None);
+        }
+        let since = *self.over_soft_since.get_or_insert_with(Instant::now);
+        let deadline = since + Duration::from_secs(limit.soft_seconds.into());
+        if Instant::now() >= deadline {
+            return Err(End::OverLimit(queued));
+        }
+        Ok(Some(deadline))
+    }
+}
+
+/// How much a connection has done since it last waited for its socket, and when that's enough
+/// for it to let the others go first.
+///
+/// A connection that waits gives up its thread, and most do after every command. One that's
+/// moving a large value or working through a long pipeline doesn't: there's always more to
+/// read, or room to write. Left alone it would run until the runtime's own budget stopped it,
+/// tens of megabytes later, and the runtime would then poll it again straight away. And a
+/// thread that's running a task isn't looking at its sockets, so a `PING` that arrives on
+/// another connection meanwhile isn't even noticed.
+///
+/// So such a connection yields, the way that sends the thread to look for other work and for
+/// input before it comes back: after every so many bytes read and written, and every so many
+/// commands run. The counts start again whenever it does have to wait, so a connection that
+/// takes turns anyway is never made to.
+#[derive(Debug)]
+struct Pace {
+    bytes: usize,
+    commands: usize,
+    after_bytes: usize,
+    after_commands: usize,
+}
+
+impl Pace {
+    fn new(tuning: &Tuning) -> Pace {
+        Pace {
+            bytes: 0,
+            commands: 0,
+            after_bytes: tuning.yield_after_bytes,
+            after_commands: tuning.yield_after_commands,
+        }
+    }
+
+    /// Counts bytes read from the socket or written to it.
+    fn moved(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// Counts a command run.
+    fn ran_command(&mut self) {
+        self.commands += 1;
+    }
+
+    /// Lets the others go first, if this connection has done enough since it last waited.
+    async fn give_way(&mut self) {
+        if self.bytes >= self.after_bytes || self.commands >= self.after_commands {
+            self.rested();
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Runs `wait`, which is the connection waiting for its socket, and starts the counts
+    /// again if it has to wait.
+    async fn through<T>(&mut self, wait: impl Future<Output = T>) -> T {
+        tokio::pin!(wait);
+        std::future::poll_fn(|cx| {
+            let poll = wait.as_mut().poll(cx);
+            // When it's the runtime's budget that has run out, nothing was waited for: the
+            // task is polled again at once, with no other task or socket looked at first.
+            if poll.is_pending() && has_budget_remaining() {
+                self.rested();
+            }
+            poll
+        })
+        .await
+    }
+
+    fn rested(&mut self) {
+        self.bytes = 0;
+        self.commands = 0;
+    }
+}
+
+/// When the connection will have sat idle for longer than `timeout` allows, if it neither
+/// sends nor is sent anything before then. `None` if there's no timeout.
+fn idle_deadline(server: &Shared, entry: &ClientEntry) -> Option<Instant> {
+    server.settings.timeout().map(|timeout| {
+        let last_active = Duration::from_millis(entry.last_active_ms());
+        Instant::from_std(server.started + last_active + timeout)
+    })
+}
+
+/// Resolves at `deadline`, or never if there's none.
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -463,58 +769,6 @@ fn make_room(buf: &mut BytesMut, peak: &mut usize, room: usize) {
     // from the start rather than making a new one.
     buf.reserve(room);
     *peak = (*peak).max(buf.capacity());
-}
-
-/// What a connection is waiting on its socket for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Wait {
-    /// More of the client's input. Nothing is in flight, so a server that's stopping doesn't
-    /// wait any longer.
-    ForInput,
-    /// Room to write a reply. A reply in flight is finished even while the server stops.
-    ForOutput,
-}
-
-/// Waits for `io`, but not for ever: `None` means the wait was given up, because the
-/// connection sat idle for longer than `timeout` allows, or the server is stopping and this was
-/// a wait for input.
-///
-/// The idle timeout applies to writes too. A client that stops reading its reply is as idle as
-/// one that stops sending, and holds more.
-async fn patiently<T>(
-    server: &Shared,
-    entry: &ClientEntry,
-    wait: Wait,
-    io: impl Future<Output = io::Result<T>>,
-) -> io::Result<Option<T>> {
-    tokio::pin!(io);
-    loop {
-        // Read each time round: CONFIG SET can change it while this waits, and wakes the
-        // connection so that it looks. Idle time is counted from the last byte either way, so a
-        // timeout set on a connection that has been quiet for longer closes it at once.
-        let deadline = server.settings.timeout().map(|timeout| {
-            let last_active = Duration::from_millis(entry.last_active_ms());
-            tokio::time::Instant::from_std(server.started + last_active + timeout)
-        });
-        tokio::select! {
-            biased;
-            result = &mut io => return result.map(Some),
-            () = entry.wake.notified() => {
-                if wait == Wait::ForInput && server.is_stopping() {
-                    return Ok(None);
-                }
-            }
-            () = idle_until(deadline) => return Ok(None),
-        }
-    }
-}
-
-/// Resolves at `deadline`, or never if there's none.
-async fn idle_until(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
-        None => std::future::pending().await,
-    }
 }
 
 #[cfg(test)]
