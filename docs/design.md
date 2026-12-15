@@ -516,8 +516,10 @@ cargo test --workspace --locked
 ### `ci.yml`
 
 On every pull request: format, lint and test, plus a build of the Docker image that runs
-`vapor --version` in it. The "CI result" job sums the others up, and is the one check to require
-in branch protection.
+`vapor --version` in it. The image build keeps cargo's registry and target dir between runs of a
+pull request (the Dockerfile's cache mounts, saved to the Actions cache), so only the first push
+compiles everything. The "CI result" job sums the others up, and is the one check to require in
+branch protection.
 
 ### `release.yml`
 
@@ -526,25 +528,32 @@ Two tracks share one workflow:
 - **Every merge to `main`** releases a patch version, marked as a prerelease.
 - **Running it by hand** (from `main` only) releases a stable version, bumped by the amount
   chosen (`major`, `minor` or `patch`), with notes listing the pull requests merged since the
-  last stable release.
+  last stable release (all of them, for the first).
 
 How it works:
 
 - The version comes from `wuguishifu/version-bump-workflow@v1` with the prefix `v`, counting from
-  the latest `vX.Y.Z` tag. It's computed once, in the first job.
+  the latest `vX.Y.Z` tag. It's computed once, in the first job, and handed to the others.
 - One concurrency group, never cancelled: two runs computing versions at once would pick the same
   one.
 - `skip-release` or `no-deploy` in the merge commit's message skips that merge's release. Changes
-  to documentation alone don't trigger one.
+  to documentation and licenses alone (`**.md`, `docs/**`, `LICENSE-*`) don't trigger one.
 - **Build** runs once per architecture (amd64 and arm64, each on a native runner). It builds the
   `Dockerfile`'s binary stage with `VAPOR_VERSION` set, takes the static binary out of it, runs it
-  to check it reports that version, and uploads it as `vapor-<version>-linux-<arch>.tar.gz` with
-  a checksum. Nothing is published.
-- **Release** runs once every build has passed. It builds the multi-architecture image from those
-  same binaries, pushes it to `ghcr.io/wuguishifu/vapor`, then creates the GitHub release with the
-  tarballs attached. Creating the release creates the tag the next version counts from, so it's
-  the last step: if anything before it fails, a re-run computes the same version.
+  to check it reports exactly `vapor <version>`, checks it's statically linked, and uploads it as
+  `vapor-<version>-linux-<arch>.tar.gz` with a checksum (`<tarball>.sha256`, in `sha256sum`'s
+  format). The tarball holds one directory with the binary, the README and the licenses. Nothing
+  is published.
+- **Release** runs once every build has passed. It checks the checksums, builds the
+  multi-architecture image from those same binaries, pushes it to `ghcr.io/wuguishifu/vapor`,
+  pulls it back to check it runs and reports the version, then creates the GitHub release with
+  the tarballs and checksums attached. A stable release is marked latest on GitHub; a prerelease
+  never is. Creating the release creates the tag the next version counts from, so it's the last
+  step: if anything before it fails, a re-run computes the same version and pushes the image again.
 - **Cleanup** deletes the build artifacts once the release is out.
+
+Each job's token gets only what that job needs: the builds can only read, and only the release
+job can write to the repository and the registry.
 
 Image tags:
 
@@ -559,10 +568,24 @@ The version number alone doesn't say whether a release is stable: `0.1.2` can be
 
 ### `Dockerfile`
 
-One file builds the binary and the image. Its binary stage compiles a static musl build; its
-final stage is `scratch` plus the binary. A build argument swaps the binary stage for prebuilt
-binaries, which is how the release job assembles the image without compiling again. So `docker
-build .` on a laptop, the image CI builds for a pull request, and a release all use one recipe.
+One file builds the binary and the image, so `docker build .` on a laptop, the image CI builds for
+a pull request, and a release all use one recipe.
+
+- The **build** stage compiles on `rust:<RUST_VERSION>-alpine`, whose musl target links
+  statically. `RUST_VERSION` must match `rust-toolchain.toml`; the build fails if it doesn't. The
+  cargo registry and target dir are cache mounts, the target dir one per architecture.
+- The **binary** stage holds the binary alone, so `--target binary --output type=local,dest=out`
+  exports just that. With `--build-arg BINARY=prebuilt` it takes `prebuilt/linux-<arch>/vapor`
+  from the build context instead, and nothing is compiled: that's how the release job assembles
+  the image from the binaries it already built and checked.
+- The **final** stage is `scratch` plus the binary at `/usr/local/bin/vapor`, its entrypoint. It
+  runs as user `65532`, sets `VAPOR_BIND=0.0.0.0`, exposes 6379, and carries the OCI labels
+  (`source`, which links the package to the repository on GHCR, `version` and `revision`
+  included).
+- `VAPOR_VERSION` is the version the binary reports; unset or empty, it reports 0.0.0.
+
+The image has no shell or other tools, so the `HEALTHCHECK` that pull request 5 adds has to run
+the `vapor` binary itself.
 
 ## Build plan
 

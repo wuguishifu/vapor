@@ -1,0 +1,10 @@
+# The Dockerfile copies only what cargo needs (and prebuilt/ for releases), so none of this would
+# reach an image. Leaving it out keeps the context the builder is sent small, and keeps local
+# builds, worktrees and git history off the builder.
+.git/
+.github/
+.claude/
+target/
+docs/
+*.md
+.DS_Store

@@ -1,2 +1,5 @@
 /target
 .DS_Store
+# What the Dockerfile exports (--output) and reads (BINARY=prebuilt) when tried by hand
+/out
+/prebuilt
