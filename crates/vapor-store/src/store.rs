@@ -1,15 +1,33 @@
-use std::marker::PhantomData;
+use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use crate::{Blob, Clock, Memory, OutOfMemory, Reservation};
+use foldhash::quality::SeedableRandomState;
+
+use crate::{Blob, Clock, Memory, OutOfMemory, Reservation, SystemClock};
+
+mod db;
+mod gate;
+mod guard;
+mod key;
+mod shard;
+#[cfg(test)]
+mod tests;
+mod watch;
+
+pub use db::Db;
+pub use gate::{ExclusiveGate, SharedGate};
+pub use guard::{EntryMut, EntryRef, Guard};
+pub use watch::Watcher;
 
 /// How a [`Store`] is set up.
 #[derive(Clone, Debug)]
 pub struct StoreConfig {
-    /// How many numbered databases `SELECT` can reach.
+    /// How many numbered databases `SELECT` can reach. At least one.
     pub databases: usize,
-    /// How many shards each database's keys are split over. 0 picks a number from the machine's
-    /// core count. Tests use 1 or 2, to put chosen keys in the same shard or different ones.
+    /// How many shards each database's keys are split over, rounded up to a power of two. 0
+    /// picks a number from the machine's core count. Tests use 1 or 2, to put chosen keys in the
+    /// same shard or different ones.
     pub shards: usize,
     /// The most bytes one chunk of a value holds.
     pub chunk_size: usize,
@@ -50,12 +68,41 @@ pub enum EvictionPolicy {
     VolatileTtl,
 }
 
+impl EvictionPolicy {
+    const ALL: [EvictionPolicy; 6] = [
+        EvictionPolicy::NoEviction,
+        EvictionPolicy::AllKeysLru,
+        EvictionPolicy::VolatileLru,
+        EvictionPolicy::AllKeysRandom,
+        EvictionPolicy::VolatileRandom,
+        EvictionPolicy::VolatileTtl,
+    ];
+
+    /// The policy's place in [`ALL`](EvictionPolicy::ALL), which is how the store keeps it in
+    /// an atomic.
+    fn number(self) -> u8 {
+        let place = EvictionPolicy::ALL
+            .iter()
+            .position(|&policy| policy == self);
+        place.expect("every policy is listed") as u8
+    }
+}
+
 /// What a key holds. Strings are the only type for now; `TYPE` and `WRONGTYPE` errors are why
 /// this is an enum already.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Value {
     String(Blob),
+}
+
+impl Value {
+    /// Bytes counted in [`Memory`] for this value. O(1).
+    pub fn memory_usage(&self) -> u64 {
+        match self {
+            Value::String(blob) => blob.memory_usage(),
+        }
+    }
 }
 
 /// What happens to a key's expiry when its value is set.
@@ -65,7 +112,9 @@ pub enum Expiry {
     Clear,
     /// The key keeps the expiry it had, if any (`KEEPTTL`).
     Keep,
-    /// The key expires at this time, in milliseconds since the Unix epoch.
+    /// The key expires at this time, in milliseconds since the Unix epoch: it's there through
+    /// that millisecond and gone from the next. A time already past sets the key and expires
+    /// it at once.
     At(u64),
 }
 
@@ -83,54 +132,174 @@ pub struct StoreStats {
 }
 
 /// The keyspace: every database, and the memory they share.
-#[derive(Debug)]
 pub struct Store {
-    _private: (),
+    keyspace: Arc<Keyspace>,
+}
+
+/// What a [`Store`] holds. It's behind an `Arc` so that a [`Watcher`] can find its way back to
+/// the shards it's registered in when it's dropped, if the store is still there.
+struct Keyspace {
+    dbs: Box<[Db]>,
+    core: Arc<Core>,
+}
+
+/// What every database of a store shares.
+struct Core {
+    /// What tells this store from every other the process has made: see [`Core::id`].
+    id: usize,
+    memory: Arc<Memory>,
+    clock: Arc<dyn Clock>,
+    /// The gate: see [`Store::shared`] and [`Store::exclusive`].
+    gate: gate::Gate,
+    /// While a thread holds the exclusive gate, the time it took it at, plus one. 0 the rest of
+    /// the time. See [`Core::now`].
+    frozen: AtomicU64,
+    /// An [`EvictionPolicy`], by its number.
+    policy: AtomicU8,
+    /// Hashes keys, under a seed picked when the store was made.
+    hasher: SeedableRandomState,
+    /// The bits of a key's hash that are kept. Tests clear most of them, so that keys share
+    /// hashes as they otherwise all but never would.
+    #[cfg(test)]
+    hash_mask: AtomicU64,
+}
+
+impl Core {
+    /// What tells this store from every other the process has made, this one's predecessors
+    /// included: a number, not an address, because a [`Watcher`] can outlive its store and an
+    /// address can be used again.
+    fn id(&self) -> usize {
+        self.id
+    }
+
+    /// The time, in milliseconds since the Unix epoch. While a transaction runs it's the time
+    /// the transaction started, for every thread that asks: nothing expires between two commands
+    /// of a transaction, and a sweep that was waiting for the gate can't remove a key the
+    /// transaction still sees.
+    fn now(&self) -> u64 {
+        match self.frozen.load(Ordering::Relaxed) {
+            0 => self.clock.now_ms(),
+            frozen => frozen - 1,
+        }
+    }
 }
 
 impl Store {
     /// A store on the system clock.
-    pub fn new(_config: StoreConfig) -> Store {
-        todo!("see docs/design.md, \"Keyspace\"")
+    ///
+    /// Panics if `config.databases` or `config.chunk_size` is 0.
+    pub fn new(config: StoreConfig) -> Store {
+        Store::with_clock(config, Arc::new(SystemClock))
     }
 
     /// A store on a clock of the caller's, for tests of expiry.
-    pub fn with_clock(_config: StoreConfig, _clock: Arc<dyn Clock>) -> Store {
-        todo!()
+    pub fn with_clock(config: StoreConfig, clock: Arc<dyn Clock>) -> Store {
+        assert!(config.databases > 0, "a store has at least one database");
+        let shards = match config.shards {
+            0 => default_shards(),
+            shards => shards.next_power_of_two(),
+        };
+        static STORES: AtomicUsize = AtomicUsize::new(0);
+        let core = Arc::new(Core {
+            id: STORES.fetch_add(1, Ordering::Relaxed),
+            memory: Memory::new(config.maxmemory, config.chunk_size),
+            clock,
+            gate: gate::Gate::new(),
+            frozen: AtomicU64::new(0),
+            policy: AtomicU8::new(config.maxmemory_policy.number()),
+            hasher: SeedableRandomState::random(),
+            #[cfg(test)]
+            hash_mask: AtomicU64::new(u64::MAX),
+        });
+        let dbs = (0..config.databases).map(|index| Db::new(index, shards, &core));
+        let dbs = dbs.collect();
+        Store {
+            keyspace: Arc::new(Keyspace { dbs, core }),
+        }
+    }
+
+    fn core(&self) -> &Core {
+        &self.keyspace.core
     }
 
     pub fn memory(&self) -> &Arc<Memory> {
-        todo!()
+        &self.core().memory
     }
 
+    /// The time, in milliseconds since the Unix epoch. While a thread holds the exclusive gate
+    /// this is the time it took it at: time stands still for a transaction.
     pub fn now_ms(&self) -> u64 {
-        todo!()
+        self.core().now()
     }
 
     /// How many databases there are.
     pub fn databases(&self) -> usize {
-        todo!()
+        self.keyspace.dbs.len()
     }
 
     /// Database `index`. Panics if there's no such database: the server checks `SELECT`'s
     /// argument against [`databases`](Store::databases).
-    pub fn db(&self, _index: usize) -> &Db {
-        todo!()
+    pub fn db(&self, index: usize) -> &Db {
+        &self.keyspace.dbs[index]
+    }
+
+    /// Removes every key of every database (`FLUSHALL`), and returns how many there were. Each
+    /// database is emptied as [`Db::flush`] empties it, one after another.
+    pub fn flush_all(&self) -> usize {
+        self.keyspace.dbs.iter().map(Db::flush).sum()
     }
 
     /// Removes every key whose time has come, a bounded batch per lock, and returns how many.
-    /// The server calls this on a timer; [`reserve`](Store::reserve) calls it when memory runs
-    /// short.
+    /// Nothing that was due when the sweep started is left when it returns. The server calls
+    /// this on a timer; [`reserve`](Store::reserve) calls it when memory runs short.
+    ///
+    /// A shard where nothing is due isn't locked, so a sweep with nothing to do costs a load
+    /// per shard. Each batch is removed under the shared gate and freed after its shard's lock
+    /// is released.
+    ///
+    /// Call this holding no [`Guard`].
     pub fn sweep_expired(&self) -> u64 {
-        todo!()
+        gate::no_guard_held("Store::sweep_expired");
+        let now = self.core().now();
+        let mut removed = 0;
+        for db in &self.keyspace.dbs {
+            for shard in 0..db.shards() {
+                while db.next_deadline(shard) < now {
+                    let batch = {
+                        // A transaction sees the keys it started with, so a batch waits for it.
+                        // The gate is taken a batch at a time for the same reason the lock is:
+                        // a transaction shouldn't wait for a whole sweep either.
+                        let _gate = self.shared();
+                        db.sweep_batch(shard, now)
+                    };
+                    if batch.is_empty() {
+                        break;
+                    }
+                    removed += batch.len() as u64;
+                    #[cfg(test)]
+                    tests::after_sweep_batch();
+                    // What the batch removed is freed here: its shard's lock is released, and
+                    // so is the gate if the sweep was what took it. It isn't left to wait for
+                    // a gate the caller holds, because a caller short of memory needs it back
+                    // now.
+                    drop(batch);
+                }
+            }
+        }
+        removed
     }
 
     /// Reserves room for a value of `bytes` about to be read in. If it doesn't fit, makes room
     /// first: drops every expired key, then evicts by the policy. Fails if that isn't enough.
     ///
-    /// Call this holding no [`Guard`]: making room locks shards.
-    pub fn reserve(&self, _bytes: u64) -> Result<Reservation, OutOfMemory> {
-        todo!()
+    /// Call this holding no [`Guard`]: making room locks shards. Holding the gate is fine.
+    pub fn reserve(&self, bytes: u64) -> Result<Reservation, OutOfMemory> {
+        let memory = self.memory();
+        if let Ok(reservation) = memory.try_reserve(bytes) {
+            return Ok(reservation);
+        }
+        self.make_room();
+        memory.try_reserve(bytes)
     }
 
     /// Checks the limit before a command that adds data runs, making room as
@@ -138,175 +307,93 @@ impl Store {
     ///
     /// Call this holding no [`Guard`].
     pub fn ensure_memory(&self) -> Result<(), OutOfMemory> {
-        todo!()
+        let memory = self.memory();
+        if !memory.is_over_limit() {
+            return Ok(());
+        }
+        self.make_room();
+        if memory.is_over_limit() {
+            Err(OutOfMemory)
+        } else {
+            Ok(())
+        }
     }
 
-    pub fn set_maxmemory_policy(&self, _policy: EvictionPolicy) {
-        todo!()
+    /// Frees what can be freed when a write doesn't fit under the limit, in the order "Memory
+    /// limit" in `docs/design.md` gives. The caller checks the limit again afterwards.
+    fn make_room(&self) {
+        // 1. Every key that has already expired, under every policy: as far as any client can
+        //    tell, those are gone already.
+        self.sweep_expired();
+        // 2. Evict by the policy. This is where eviction goes: until then, a store that's
+        //    still short of room refuses the write, which is what `noeviction` does anyway.
+    }
+
+    pub fn set_maxmemory_policy(&self, policy: EvictionPolicy) {
+        let policy = policy.number();
+        self.core().policy.store(policy, Ordering::Relaxed);
     }
 
     pub fn maxmemory_policy(&self) -> EvictionPolicy {
-        todo!()
+        let policy = self.core().policy.load(Ordering::Relaxed);
+        EvictionPolicy::ALL[usize::from(policy)]
     }
 
-    /// Held by every command while it runs, and by a sweep. Any number can hold it at once.
+    /// Held by every command while it runs, and by a sweep for each batch. Any number can hold
+    /// it at once.
+    ///
+    /// A thread that already holds the gate, shared or exclusive, gets another shared one for
+    /// nothing, so a transaction can run its commands the way they're run outside one. Gates
+    /// are dropped in the reverse of the order they were taken, as scopes drop them.
+    ///
+    /// What guards remove under a gate is freed when the gate is released, not before.
     pub fn shared(&self) -> SharedGate<'_> {
-        todo!()
+        SharedGate::new(self.core())
     }
 
     /// Held by `EXEC` while it runs its commands: nothing else runs until it's released, which is
     /// what makes a transaction atomic.
+    ///
+    /// Time stands still while it's held: [`now_ms`](Store::now_ms) and every guard work with
+    /// the time it was taken at, so no key expires part way through a transaction. As under the
+    /// shared gate, what guards remove is freed once the gate is released.
+    ///
+    /// Panics on a thread that already holds the gate: a shared gate can't be made exclusive.
     pub fn exclusive(&self) -> ExclusiveGate<'_> {
-        todo!()
+        ExclusiveGate::new(self.core())
+    }
+
+    /// A watcher of this store's keys, watching none yet: see [`Watcher`].
+    pub fn watcher(&self) -> Watcher {
+        Watcher::new(&self.keyspace)
     }
 
     pub fn stats(&self) -> StoreStats {
-        todo!()
+        let mut stats = StoreStats::default();
+        for db in &self.keyspace.dbs {
+            db.add_stats(&mut stats);
+        }
+        stats
     }
 }
 
-/// See [`Store::shared`]. Not `Send`, so it can't be held across an `await`.
-#[derive(Debug)]
-pub struct SharedGate<'a> {
-    _store: PhantomData<&'a Store>,
-    _not_send: PhantomData<*const ()>,
-}
-
-/// See [`Store::exclusive`]. Not `Send`, so it can't be held across an `await`.
-#[derive(Debug)]
-pub struct ExclusiveGate<'a> {
-    _store: PhantomData<&'a Store>,
-    _not_send: PhantomData<*const ()>,
-}
-
-/// One numbered database.
-#[derive(Debug)]
-pub struct Db {
-    _private: (),
-}
-
-impl Db {
-    /// Locks the shards that hold `keys`, always in the same order so two commands can't
-    /// deadlock. Everything a command does to those keys through the guard is atomic.
-    pub fn lock(&self, _keys: &[&[u8]]) -> Guard<'_> {
-        todo!("see docs/design.md, \"Keyspace\"")
-    }
-
-    /// Locks every shard, for commands that take the whole database at once.
-    pub fn lock_all(&self) -> Guard<'_> {
-        todo!()
-    }
-
-    /// How many keys the database holds, without locking. May count keys that have expired but
-    /// not been removed yet, as Redis's `DBSIZE` does.
-    pub fn len(&self) -> usize {
-        todo!()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        todo!()
-    }
-
-    /// How many keys have an expiry, without locking.
-    pub fn expires_len(&self) -> usize {
-        todo!()
-    }
-
-    /// One step of `SCAN`. `cursor` is 0 to start, and the returned cursor is 0 when the scan is
-    /// done. Returns about `count` keys that `filter` accepts. A key that's in the database for
-    /// the whole scan is returned exactly once.
-    pub fn scan(
-        &self,
-        _cursor: u64,
-        _count: usize,
-        _filter: &mut dyn FnMut(&[u8], &Value) -> bool,
-    ) -> (u64, Vec<Vec<u8>>) {
-        todo!()
-    }
-
-    /// A key picked at random, or `None` if the database is empty.
-    pub fn random_key(&self) -> Option<Vec<u8>> {
-        todo!()
-    }
-
-    /// Removes every key, and returns how many there were.
-    pub fn flush(&self) -> usize {
-        todo!()
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("databases", &self.databases())
+            .field("shards", &self.db(0).shards())
+            .field("memory", self.memory())
+            .finish_non_exhaustive()
     }
 }
 
-/// A set of locked shards, and the only way to reach the keys in them.
+/// How many shards a database gets when the configuration doesn't say: sixteen for every core,
+/// as a power of two, and between 16 and 1024.
 ///
-/// Every accessor first removes the key if its time has come, so callers never see an expired
-/// key. Values that are removed or replaced are kept until the guard is dropped and freed after
-/// its locks are released, so freeing a huge value never happens under a lock.
-///
-/// Reaching a key whose shard the guard didn't lock panics: it's a bug in the command. A guard
-/// isn't `Send`, so it can't be held across an `await`.
-#[derive(Debug)]
-pub struct Guard<'a> {
-    _db: PhantomData<&'a Db>,
-    _not_send: PhantomData<*const ()>,
-}
-
-impl Guard<'_> {
-    /// The time this guard works with, read once when it was made, in milliseconds since the
-    /// Unix epoch.
-    pub fn now_ms(&self) -> u64 {
-        todo!()
-    }
-
-    /// Looks a key up for a read: counts a hit or a miss and marks the key as just used.
-    pub fn get(&mut self, _key: &[u8]) -> Option<EntryRef<'_>> {
-        todo!()
-    }
-
-    /// Looks a key up without counting it as a use (`TTL`, `TYPE`, `OBJECT`, `EXISTS`).
-    pub fn peek(&mut self, _key: &[u8]) -> Option<EntryRef<'_>> {
-        todo!()
-    }
-
-    /// Looks a key up to change its value in place (`APPEND`, `SETRANGE`, `INCR`). The key
-    /// counts as modified from this call on, whether or not the caller changes anything.
-    pub fn get_mut(&mut self, _key: &[u8]) -> Option<EntryMut<'_>> {
-        todo!()
-    }
-
-    /// Sets a key's value, replacing any it had.
-    pub fn set(&mut self, _key: &[u8], _value: Value, _expiry: Expiry) {
-        todo!()
-    }
-
-    /// Removes a key. Returns whether it was there.
-    pub fn remove(&mut self, _key: &[u8]) -> bool {
-        todo!()
-    }
-
-    /// Removes a key and returns what it held and when it was due to expire (`GETDEL`, `RENAME`).
-    pub fn take(&mut self, _key: &[u8]) -> Option<(Value, Option<u64>)> {
-        todo!()
-    }
-
-    /// Sets when a key expires, or with `None` that it doesn't. Returns whether the key exists.
-    /// A time that has already come removes the key.
-    pub fn set_expiry(&mut self, _key: &[u8], _at_ms: Option<u64>) -> bool {
-        todo!()
-    }
-}
-
-/// A key's value and expiry, borrowed from a [`Guard`].
-#[derive(Debug)]
-pub struct EntryRef<'a> {
-    pub value: &'a Value,
-    /// When the key expires, in milliseconds since the Unix epoch, if it does.
-    pub expires_at: Option<u64>,
-}
-
-/// A key's value, to change in place, borrowed from a [`Guard`].
-#[derive(Debug)]
-pub struct EntryMut<'a> {
-    pub value: &'a mut Value,
-    /// When the key expires, in milliseconds since the Unix epoch, if it does. Changing a value in
-    /// place keeps its expiry; [`Guard::set_expiry`] changes it.
-    pub expires_at: Option<u64>,
+/// More shards than threads keeps two commands from meeting in one, and it keeps the shards
+/// small, which is what a `SCAN` step and the growth of a shard's tables cost in proportion to.
+/// What a shard costs when it's idle is a few hundred bytes and a load per sweep.
+fn default_shards() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    (cores * 16).next_power_of_two().clamp(16, 1024)
 }
