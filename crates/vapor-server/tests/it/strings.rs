@@ -1287,8 +1287,9 @@ async fn setrange_refuses_a_gap_longer_than_its_limit() {
 }
 
 /// Out of the box the limit is 512 MB, which Redis's own limit on a string never lets a gap
-/// reach: what Redis refuses for its length vapor refuses for the gap, and what Redis accepts
-/// vapor does too. The commands that are accepted aren't run here, for what they'd allocate.
+/// reach: a gap that vapor refuses, Redis refuses too, for the string's length. It doesn't hold
+/// the other way round. Redis counts what's written as well as the gap, so it refuses a gap of
+/// exactly 512 MB, which vapor makes. That isn't run here, for what it would allocate.
 #[tokio::test]
 async fn the_default_gap_limit_is_where_redis_s_strings_end() {
     let mut d = differential!();
