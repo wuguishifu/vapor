@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use vapor_server::config::{OutputBufferLimit, OutputBufferLimits};
+
 use crate::support::normalize::{fields, text};
 use crate::support::{Config, PASSWORD, Pair, Reply, TestServer, differential};
 
@@ -36,6 +38,7 @@ async fn config_get() {
     d.same("CONFIG GET tcp-keepalive").await;
     d.same("CONFIG GET maxclients").await;
     d.same("CONFIG GET loglevel").await;
+    d.same("CONFIG GET client-output-buffer-limit").await;
     // Nothing for what isn't a setting, and once for what's asked twice.
     assert_eq!(d.same("CONFIG GET nosuch").await, "*0\r\n");
     d.same("CONFIG GET \"\"").await;
@@ -73,6 +76,7 @@ async fn config_get_by_pattern() {
         "tcp-keepalive",
         "maxclients",
         "proto-max-bulk-len",
+        "client-output-buffer-limit",
         "loglevel",
         "save",
         "appendonly",
@@ -101,6 +105,8 @@ async fn config_get_by_pattern() {
         "*a*e",
         "h?",
         "nosuch*",
+        "client*",
+        "*limit",
         "maxmemory\\-policy",
         "*\\*",
     ] {
@@ -139,6 +145,14 @@ async fn config_get_reports_how_vapor_was_started() {
         tcp_keepalive: 60,
         maxclients: 100,
         proto_max_bulk_len: 64 * 1024 * 1024,
+        client_output_buffer_limit: OutputBufferLimits {
+            normal: OutputBufferLimit {
+                hard: 64 * 1024 * 1024,
+                soft: 16 * 1024 * 1024,
+                soft_seconds: 30,
+            },
+            ..OutputBufferLimits::default()
+        },
         loglevel: vapor_server::config::LogLevel::Warning,
         ..Config::default()
     })
@@ -159,6 +173,11 @@ async fn config_get_reports_how_vapor_was_started() {
         ("tcp-keepalive", "60".to_owned()),
         ("maxclients", "100".to_owned()),
         ("proto-max-bulk-len", "67108864".to_owned()),
+        (
+            "client-output-buffer-limit",
+            "normal 67108864 16777216 30 slave 268435456 67108864 60 pubsub 33554432 8388608 60"
+                .to_owned(),
+        ),
         ("loglevel", "warning".to_owned()),
         ("save", String::new()),
         ("appendonly", "no".to_owned()),
@@ -377,6 +396,111 @@ async fn config_set_proto_max_bulk_len() {
         d.server.memory.used() == 99_999_999_999
     })
     .await;
+}
+
+#[tokio::test]
+async fn config_set_client_output_buffer_limit() {
+    const LIMIT: &str = "client-output-buffer-limit";
+    let mut d = differential!();
+    d.same(["CONFIG", "GET", LIMIT]).await;
+    // Redis's own format: a class and its three numbers, for as many classes as are named.
+    // The rest keep what they had, and what's read back is always all three.
+    for value in [
+        "normal 64mb 16mb 60",
+        "pubsub 1 2 3",
+        "slave 4 5 6",
+        "replica 7 8 9",
+        "NORMAL 100k 200K 3",
+        "Replica 1 1 1 PubSub 2 2 2 normal 3000000 3000000 3",
+        // The same class twice: the last one stands.
+        "normal 1000001 2 3 normal 4000000 5 6",
+        // Naming none changes none.
+        "",
+        // Sizes are read as maxmemory is, and saturate.
+        "normal 1gb 1g 2147483647",
+        "normal 99999999999999999999 18446744073709551615 +5",
+        // The seconds are a C `int` read by `strtoll`: an empty word is 0, blanks may lead,
+        // and only the low 32 bits of a long number are kept.
+        "normal 7000000 7000000 ",
+        "normal  7000000 7",
+        "normal 7000000 7000000 \t5",
+        "normal 7000000 7000000 -0",
+        "normal 7000000 7000000 4294967296",
+        "normal 7000000 7000000 4294967297",
+        "normal 7000000 7000000 -4294967296",
+        // Each word is a C string, which a zero byte ends.
+        "normal 5000000\0abc 1 1",
+        "normal 5000000 1 6\0abc",
+        "normal\0x 5000000 1 1",
+        "normal 0 0 0",
+    ] {
+        assert_eq!(same_set(&mut d, LIMIT, value).await, "+OK\r\n", "{value:?}");
+    }
+    for refused in [
+        // Not four words to a class.
+        "normal",
+        "normal 0 0",
+        "normal 0 0 0 pubsub",
+        "normal 0 0 0 ",
+        " normal 0 0 0",
+        "normal  0 0 0",
+        // Not a class a limit can be set for.
+        "master 0 0 0",
+        "everyone 0 0 0",
+        "norma 0 0 0",
+        "normal\t 0 0 0",
+        // Not numbers.
+        "normal -1 0 0",
+        "normal 0 -1 0",
+        "normal 0 1tb 0",
+        "normal 1.5mb 0 0",
+        "normal 0 0 -1",
+        "normal 0 0 3s",
+        "normal 0 0 1.5",
+        "normal 0 0 0x10",
+        "normal 0 0 +",
+        "normal 0 0 -",
+        "normal 0 0 2147483648",
+        "normal 0 0 9223372036854775807",
+        "normal 0 0 99999999999999999999",
+        // One class that's wrong and none of them is set.
+        "normal 1 1 1 pubsub x 0 0",
+        "normal 1 1 1 nosuch 0 0 0",
+        "normal 1 1 1 pubsub 0 0",
+    ] {
+        let reply = same_set(&mut d, LIMIT, refused).await;
+        assert!(reply.is_error(), "{refused:?}: {reply:?}");
+    }
+    // With other settings it's all or nothing as they are.
+    d.same([
+        "CONFIG",
+        "SET",
+        "timeout",
+        "abc",
+        LIMIT,
+        "normal 5000000 5000000 5",
+    ])
+    .await;
+    d.same(["CONFIG", "SET", LIMIT, "normal 0 0 x", "timeout", "30"])
+        .await;
+    d.same_by(["CONFIG", "GET", LIMIT, "timeout"], settings)
+        .await;
+    d.same([
+        "CONFIG",
+        "SET",
+        "timeout",
+        "0",
+        "Client-Output-Buffer-Limit",
+        "normal 1mb 0 0",
+    ])
+    .await;
+    let (vapor, _) = d
+        .same_by(["CONFIG", "GET", LIMIT, "timeout"], settings)
+        .await;
+    assert_eq!(
+        settings(&vapor)[LIMIT],
+        "normal 1048576 0 0 slave 1 1 1 pubsub 2 2 2"
+    );
 }
 
 #[tokio::test]

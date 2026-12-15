@@ -22,6 +22,7 @@ mod info;
 mod large_args;
 mod lifecycle;
 mod memory;
+mod output;
 mod server;
 mod store;
 

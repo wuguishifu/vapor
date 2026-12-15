@@ -147,6 +147,25 @@ def keys(r: redis.Redis):
     check(replies[:1000] == [True] * 1000, "SETs in a pipeline")
     check(replies[1000:] == [str(i).encode() for i in range(1000)], "GETs in a pipeline")
 
+    # redis-py writes a whole pipeline before it reads the first reply: 43 MB of commands
+    # here, with 41 MB of replies behind them. That's several times what the sockets hold
+    # between them even at their largest, which the 32 MiB value may have made them. The
+    # server has to go on reading with its replies unread, or neither side would ever finish.
+    step("a pipeline far longer than the sockets hold")
+    pipe = r.pipeline(transaction=False)
+    count = 40_000
+    for i in range(count):
+        pipe.set(f"smoke:long:{i % 1000}", f"{i:01000d}")
+        pipe.get(f"smoke:long:{i % 1000}")
+    replies = pipe.execute()
+    check(len(replies) == 2 * count, f"a reply to every command: {len(replies)}")
+    check(replies[0::2] == [True] * count, "SETs in a long pipeline")
+    check(
+        replies[1::2] == [f"{i:01000d}".encode() for i in range(count)],
+        "GETs in a long pipeline, each with the value set just before it",
+    )
+    check(r.unlink(*[f"smoke:long:{i}" for i in range(1000)]) == 1000, "UNLINK")
+
     step("MSET and MGET")
     check(r.mset({"smoke:m1": "a", "smoke:m2": "b"}) is True, "MSET")
     check(r.mget("smoke:m1", "smoke:missing", "smoke:m2") == [b"a", None, b"b"], "MGET")

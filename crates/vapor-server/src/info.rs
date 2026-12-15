@@ -153,6 +153,8 @@ fn stats(shared: &Shared, out: &mut String) {
         "keyspace_hits": keys.keyspace_hits,
         "keyspace_misses": keys.keyspace_misses,
         "total_error_replies": totals.error_replies,
+        "client_output_buffer_limit_disconnections":
+            stats.output_limit_disconnections.load(Ordering::Relaxed),
     });
 }
 

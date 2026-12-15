@@ -6,7 +6,9 @@ use vapor_store::EvictionPolicy;
 
 use super::registry;
 use super::{Acl, Arg, CommandSpec, Context, Flags, Reply, group::SERVER};
-use crate::config::{self, MAX_PROTO_MAX_BULK_LEN, MIN_PROTO_MAX_BULK_LEN};
+use crate::config::{
+    self, MAX_PROTO_MAX_BULK_LEN, MIN_PROTO_MAX_BULK_LEN, OutputBufferLimitsChange,
+};
 use crate::dispatch::c_string;
 use crate::glob::glob_match;
 use crate::server::{Shared, unix_time};
@@ -342,6 +344,7 @@ enum Change {
     MaxMemorySamples(usize),
     Timeout(u64),
     ProtoMaxBulkLen(u64),
+    OutputBufferLimits(OutputBufferLimitsChange),
     /// The value is the one vapor always has.
     Nothing,
 }
@@ -450,6 +453,11 @@ const SETTINGS: &[Setting] = &[
                 Err("argument must be between 1048576 and 9223372036854775807 inclusive")
             }
         }),
+    },
+    Setting {
+        name: "client-output-buffer-limit",
+        get: |server| Bytes::from(server.settings.output_buffer_limits().to_string()),
+        parse: Some(|value| OutputBufferLimitsChange::parse(value).map(Change::OutputBufferLimits)),
     },
     Setting {
         name: "loglevel",
@@ -583,6 +591,11 @@ fn config_set(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
                 server.clients.wake_all();
             }
             Change::ProtoMaxBulkLen(len) => server.settings.set_proto_max_bulk_len(len),
+            Change::OutputBufferLimits(change) => {
+                server.settings.change_output_buffer_limits(&change);
+                // A connection waiting on its socket may hold more than the new limit allows.
+                server.clients.wake_all();
+            }
             Change::Nothing => {}
         }
     }

@@ -143,6 +143,8 @@ impl Differential {
             "FLUSHALL",
             "CONFIG SET maxmemory 0 maxmemory-policy noeviction maxmemory-samples 5 timeout 0",
             "CONFIG SET proto-max-bulk-len 536870912",
+            "CONFIG SET client-output-buffer-limit \"normal 0 0 0 slave 268435456 67108864 60 \
+             pubsub 33554432 8388608 60\"",
             // A test's own vapor counts hits, misses and expired keys from zero, and so does
             // the oracle once it's told to: FLUSHALL leaves its counters as they were.
             "CONFIG RESETSTAT",

@@ -32,8 +32,7 @@ vapor is:
 - **Built for large values.** There's no 512 MB limit on a value. A value longer than 1 MiB is
   read from the socket straight into the store, and sent from the store straight to the socket,
   in 1 MiB chunks, so the server never holds a second copy. Other clients' commands run
-  meanwhile, rather than waiting for the transfer (though for now one transfer slows them to about
-  a millisecond: see [Performance](#performance)).
+  meanwhile, rather than waiting for the transfer.
 - **Multi-threaded.** Commands from different connections run in parallel on every core. Each
   command is atomic, and so is each transaction.
 - **Quick to give memory back.** Keys are removed in the order of their deadlines, ten times a
@@ -118,6 +117,11 @@ Clients that switch to RESP3 with `HELLO 3` get RESP3. vapor reports itself as R
 real version is `vapor_version` in `INFO server`. With a password set, clients authenticate with
 `AUTH <password>` or `AUTH default <password>`, as with Redis's single default user.
 
+A pipeline can be as long as the client likes, and the client doesn't have to read replies while
+it writes: redis-py and go-redis send a whole pipeline before they read the first reply. The
+replies wait in the server until the client takes them. As in Redis, nothing limits how much
+waits unless `client-output-buffer-limit` says so.
+
 ## Configuration
 
 Each setting is a flag, and can also be given as an environment variable. The names are
@@ -138,6 +142,7 @@ Redis's.
 | `--tcp-keepalive` | `VAPOR_TCP_KEEPALIVE` | `300` | Seconds between TCP keepalive probes on idle connections. 0 turns them off. |
 | `--maxclients` | `VAPOR_MAXCLIENTS` | `10000` | The most clients connected at once. |
 | `--proto-max-bulk-len` | `VAPOR_PROTO_MAX_BULK_LEN` | `0` | The longest argument accepted, e.g. 512mb. 0 is no limit. |
+| `--client-output-buffer-limit` | `VAPOR_CLIENT_OUTPUT_BUFFER_LIMIT` | `normal 0 0 0` | Close a client that leaves this many bytes of replies unread, as Redis's setting does: normal &lt;hard&gt; &lt;soft&gt; &lt;seconds&gt;. 0 is no limit. |
 | `--loglevel` | `VAPOR_LOGLEVEL` | `notice` | How much to log: debug, verbose, notice or warning. |
 <!-- End of the generated configuration table. -->
 
@@ -147,9 +152,13 @@ Redis's.
 - A setting that makes no sense (`--hz 0`, a policy vapor doesn't have) stops the server at
   startup with an error.
 - `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `requirepass`,
-  `timeout` and `proto-max-bulk-len` while the server runs. The others are read once at startup, and
-  `CONFIG SET` refuses them as Redis refuses a setting it can't change. `CONFIG GET` answers for
-  all of them.
+  `timeout`, `proto-max-bulk-len` and `client-output-buffer-limit` while the server runs. The
+  others are read once at startup, and `CONFIG SET` refuses them as Redis refuses a setting it
+  can't change. `CONFIG GET` answers for all of them.
+- `client-output-buffer-limit` is Redis's setting, in Redis's format: `normal 256mb 64mb 60`
+  closes a client that has 256 MB of replies it hasn't read, or has had 64 MB of them for 60
+  seconds. A large value in a reply counts by its length, so set it above the largest value a
+  client downloads. The default, `normal 0 0 0`, is no limit, as in Redis.
 - `vapor --healthcheck` checks the server that the same flags and variables describe: it exits 0
   if the server answers a `PING`, and 1 if not.
 
@@ -278,8 +287,10 @@ These are deliberate. Anything else that differs is a bug.
 - **Only commands that add data make room.** Redis evicts before every command while it's over
   its limit; vapor before a command that adds data, before a large value is read, in
   `CONFIG SET maxmemory`, and ten times a second.
-- **Queued commands aren't counted in `used_memory`**, except their large values, which are
-  already in the store's chunks. Redis counts a transaction's queue as client memory.
+- **Queued commands and unread replies aren't counted in `used_memory`**, except their large
+  values, which are already in the store's chunks. Redis counts both as client memory.
+- **A client that has finished sending still gets its replies.** Redis drops the ones it hasn't
+  sent yet when a client closes its half of the connection.
 - **After `FLUSHDB` or `FLUSHALL` changes a watched key**, `CLIENT LIST` shows `watch=0`, where
   Redis keeps counting the watched keys. Whether `EXEC` runs is the same.
 - **`SETRANGE` far past the end is refused with `OOM`** when the gap doesn't fit under
@@ -306,8 +317,9 @@ Measured against Redis 8.4 on one 14-core Mac, with the load generator on the sa
   the image set then and nothing sets now).
 - **Other clients during large transfers:** with four 64 MiB transfers running, a `PING` takes
   what it takes an idle server on the same machine (1.1 ms there), against 4.2 ms in Redis. With
-  one transfer it takes about 1 ms in both, where an idle server takes 0.04 ms; that's a known
-  problem in vapor, with a fix measured in the benchmarks.
+  one transfer it takes 0.05 ms, where an idle server takes 0.04 ms and Redis about 1 ms. Nor
+  does a connection working through a deep pipeline hold up the others: at the median their
+  commands take what an idle server's take.
 - **Expiring blobs:** vapor holds exactly the blobs that haven't expired, and its memory comes
   back down with them.
 
@@ -319,12 +331,13 @@ goes and a fix that doubled it in-process.
 - **Against Redis itself.** Every command has differential tests that send the same commands,
   error cases included, to vapor and to a real Redis 7.4, and compare the replies byte for byte.
 - **Valkey's test suite.** A subset of Valkey 7.2.17's own tests runs against a built vapor in
-  CI: 277 tests run and pass, and 191 are skipped by a list that gives the reason for each (data
+  CI: 278 tests run and pass, and 190 are skipped by a list that gives the reason for each (data
   types vapor doesn't have, tests that need Redis's debugging commands or replication, and the
   like). `tests/conformance/` has the list.
 - **Real clients.** ioredis, redis-py and go-redis connect to a built vapor in CI, over RESP2 and
-  RESP3, and round-trip values (a 32 MiB one whole and in parts), pipelines, transactions and
-  `WATCH`, expiry and `SCAN`.
+  RESP3, and round-trip values (a 32 MiB one whole and in parts), pipelines (one of 80,000
+  commands and 43 MB, written whole before a reply is read), transactions and `WATCH`, expiry
+  and `SCAN`.
 
 [docs/design.md](docs/design.md#testing) has the rest.
 

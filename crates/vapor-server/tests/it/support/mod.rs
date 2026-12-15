@@ -60,6 +60,8 @@ pub fn tiny() -> Tuning {
         read_buffer: 32,
         write_buffer_high_water: 128,
         inline_blob_max: 40,
+        yield_after_bytes: 200,
+        yield_after_commands: 3,
         ..Tuning::default()
     }
 }

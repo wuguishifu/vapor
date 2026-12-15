@@ -196,6 +196,29 @@ async function keys(r) {
     "GETs in a pipeline",
   );
 
+  // All of it is handed to the socket before any reply is looked at: 43 MB of commands, with
+  // 41 MB of replies behind them, several times what the sockets hold between them.
+  step("a pipeline far longer than the sockets hold");
+  const count = 40_000;
+  const long = r.pipeline();
+  const value = (i) => String(i).padStart(1000, "0");
+  for (let i = 0; i < count; i++) {
+    long.set(`smoke:long:${i % 1000}`, value(i));
+    long.get(`smoke:long:${i % 1000}`);
+  }
+  const answers = await long.exec();
+  check(answers.length === 2 * count, `a reply to every command: ${answers.length}`);
+  check(
+    answers.every(([error]) => error === null),
+    "no errors in the long pipeline",
+  );
+  check(
+    answers.every(([, reply], i) => reply === (i % 2 === 0 ? "OK" : value((i - 1) / 2))),
+    "each SET's OK and each GET's value, in order",
+  );
+  const longKeys = Array.from({ length: 1000 }, (_, i) => `smoke:long:${i}`);
+  check((await r.unlink(...longKeys)) === 1000, "UNLINK");
+
   step("MSET and MGET");
   check((await r.mset({ "smoke:m1": "a", "smoke:m2": "b" })) === "OK", "MSET");
   const values = await r.mget("smoke:m1", "smoke:missing", "smoke:m2");

@@ -101,9 +101,6 @@ APPEND modifies the encoding from int to raw
 # Values may pass 512 MB in vapor. run.py starts it with --proto-max-bulk-len 512mb, as Redis has
 # it, so the tests of that limit run rather than being skipped.
 
-## pipelining backpressure: vapor stops reading a connection while its replies wait to be written, so a client that writes a long pipeline without reading deadlocks. Redis buffers the replies. A design question, raised in pull request 10 of the build plan.
-PIPELINING stresser (also a regression for the old epoll bug)
-
 ## valkey: Valkey's own behaviour, which Redis 7.4, vapor's reference, doesn't share (checked against redis:7.4)
 # Redis 7.4 accepts "*3\rx" as a header line; vapor follows it ("Protocol" in docs/design.md).
 Check CRLF when parsing the querybuf

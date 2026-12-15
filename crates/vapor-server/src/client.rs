@@ -249,6 +249,11 @@ pub struct ClientEntry {
     /// How long its read buffer is and how much room is left in it, as `CLIENT LIST` reports.
     read_buffer: AtomicUsize,
     read_buffer_free: AtomicUsize,
+    /// What it has still to send, as `CLIENT LIST` reports it: the bytes of its newest
+    /// replies, how many pieces are queued ahead of them, and the bytes those have left.
+    output_unsealed: AtomicUsize,
+    output_pieces: AtomicUsize,
+    output_queued: AtomicU64,
     /// Running totals, written by the connection's task alone.
     pub(crate) commands: AtomicU64,
     pub(crate) error_replies: AtomicU64,
@@ -291,6 +296,9 @@ impl ClientEntry {
             last_command: AtomicUsize::new(0),
             read_buffer: AtomicUsize::new(0),
             read_buffer_free: AtomicUsize::new(0),
+            output_unsealed: AtomicUsize::new(0),
+            output_pieces: AtomicUsize::new(0),
+            output_queued: AtomicU64::new(0),
             commands: AtomicU64::new(0),
             error_replies: AtomicU64::new(0),
             bytes_in: AtomicU64::new(0),
@@ -325,6 +333,14 @@ impl ClientEntry {
         self.read_buffer_free.store(free, Ordering::Relaxed);
     }
 
+    /// Notes what the connection has still to send: see [`Output`](crate::reply::Output) for
+    /// the three numbers.
+    pub(crate) fn set_output(&self, unsealed: usize, pieces: usize, queued: u64) {
+        self.output_unsealed.store(unsealed, Ordering::Relaxed);
+        self.output_pieces.store(pieces, Ordering::Relaxed);
+        self.output_queued.store(queued, Ordering::Relaxed);
+    }
+
     /// How many keys the connection watches.
     pub fn watching(&self) -> usize {
         self.shown.lock().watching()
@@ -346,6 +362,11 @@ impl ClientEntry {
     /// The connection's line in `CLIENT LIST`, without the line break: Redis's fields, in
     /// Redis's order. The ones about Redis's own buffers that vapor has no counterpart for are
     /// 0.
+    ///
+    /// The buffers are as the connection last noted them, which it does when it reads and
+    /// when it writes: `qbuf` and `qbuf-free` for the read buffer, and for what it has still
+    /// to send `obl`, `oll` and `omem`. `tot-mem` is those five added up, and `events` has a
+    /// `w` while the socket hasn't taken everything, as Redis's does.
     pub fn describe(&self, now_ms: u64) -> String {
         let shown = self.shown.lock();
         let mut flags = String::new();
@@ -369,13 +390,24 @@ impl ClientEntry {
             address => registry::name_at(address).unwrap_or("NULL"),
         };
         let idle_ms = now_ms.saturating_sub(self.last_active_ms.load(Ordering::Relaxed));
+        let read_buffer = self.read_buffer.load(Ordering::Relaxed);
+        let read_buffer_free = self.read_buffer_free.load(Ordering::Relaxed);
+        let unsealed = self.output_unsealed.load(Ordering::Relaxed);
+        let pieces = self.output_pieces.load(Ordering::Relaxed);
+        let queued = self.output_queued.load(Ordering::Relaxed);
+        let total = (read_buffer + read_buffer_free + unsealed) as u64 + queued;
+        let events = if unsealed > 0 || pieces > 0 {
+            "rw"
+        } else {
+            "r"
+        };
         let mut line = String::with_capacity(256);
         // Writing to a string can't fail.
         let _ = write!(
             line,
             "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} db={} sub=0 psub=0 \
              ssub=0 multi={} watch={} qbuf={} qbuf-free={} argv-mem=0 multi-mem=0 rbs=0 rbp=0 \
-             obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} \
+             obl={} oll={} omem={} tot-mem={} events={} cmd={} user=default redir=-1 resp={} \
              lib-name={} lib-ver={}",
             self.id,
             self.addr,
@@ -388,8 +420,13 @@ impl ClientEntry {
             shown.db,
             shown.multi.map_or(-1, |queued| queued as i64),
             shown.watching(),
-            self.read_buffer.load(Ordering::Relaxed),
-            self.read_buffer_free.load(Ordering::Relaxed),
+            read_buffer,
+            read_buffer_free,
+            unsealed,
+            pieces,
+            queued,
+            total,
+            events,
             command,
             match shown.protocol {
                 Protocol::Resp2 => 2,
