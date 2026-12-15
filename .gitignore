@@ -3,3 +3,5 @@
 # What the Dockerfile exports (--output) and reads (BINARY=prebuilt) when tried by hand
 /out
 /prebuilt
+# The client smoke tests' dependencies (tests/clients)
+node_modules/
