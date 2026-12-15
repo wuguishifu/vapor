@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+# Releases don't change this: the release workflow passes the version to the build as
+# VAPOR_VERSION (see crates/vapor-server/src/lib.rs).
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wuguishifu/vapor"
+publish = false
+
+[workspace.dependencies]
+vapor-resp = { path = "crates/vapor-resp" }
+vapor-store = { path = "crates/vapor-store" }
+
+bytes = "1.12"
+clap = { version = "4.6", features = ["derive", "env"] }
+fastrand = "2.5"
+foldhash = "0.2"
+indexmap = "2.14"
+mimalloc = "0.1.52"
+parking_lot = "0.12"
+proptest = "1.12"
+thiserror = "2"
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[workspace.lints.rust]
+# Memory safety is why vapor is in Rust. A crate that truly needs unsafe allows it on the one item,
+# with a SAFETY comment.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
