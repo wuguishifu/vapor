@@ -1,8 +1,8 @@
 # vapor
 
 An in-memory key-value store that speaks the Redis protocol and stores values of any size that
-fits in memory. Existing Redis clients work unchanged, and moving a huge value doesn't hold up
-other clients.
+fits in memory. Existing Redis clients work unchanged, and moving a huge value doesn't make other
+clients wait for it.
 
 It was built for one job: holding short-lived blobs, from bytes to gigabytes, that live for a few
 minutes and then go away, with the memory they held going with them.
@@ -16,6 +16,7 @@ minutes and then go away, with the memory they held going with them.
 - [Large values](#large-values)
 - [Differences from Redis](#differences-from-redis)
 - [Performance](#performance)
+- [How it's tested](#how-its-tested)
 - [Commands](#commands)
 - [License](#license)
 
@@ -30,11 +31,14 @@ vapor is:
   unknown command.
 - **Built for large values.** There's no 512 MB limit on a value. A value longer than 1 MiB is
   read from the socket straight into the store, and sent from the store straight to the socket,
-  in 1 MiB chunks, so the server never holds a second copy. Other clients carry on meanwhile.
+  in 1 MiB chunks, so the server never holds a second copy. Other clients' commands run
+  meanwhile, rather than waiting for the transfer (though for now one transfer slows them to about
+  a millisecond: see [Performance](#performance)).
 - **Multi-threaded.** Commands from different connections run in parallel on every core. Each
   command is atomic, and so is each transaction.
 - **Quick to give memory back.** Keys are removed in the order of their deadlines, ten times a
-  second by default, not by sampling.
+  second by default, not by sampling, and the memory goes back to the system (with
+  `MIMALLOC_PURGE_DELAY=0`, which the image sets).
 
 vapor isn't:
 
@@ -209,7 +213,8 @@ over its limit. `INFO stats` has `evicted_keys`, and Redis's `total_eviction_exc
 
 `SET` and `GET` work for values of any size, and so do `APPEND`, `SETRANGE`, `GETRANGE`,
 `MSET`, `GETSET` and the other commands that take or return a value. vapor never holds a second
-copy of a large value, and neither the upload nor the download makes other clients wait.
+copy of a large value, and other clients' commands don't wait for an upload or a download to
+finish.
 
 The limit is usually the client, which builds a whole request or reply in memory before sending
 or after receiving it. Past a few hundred megabytes, move a value in parts with ordinary
@@ -286,7 +291,39 @@ These are deliberate. Anything else that differs is a bug.
 
 ## Performance
 
-PERFORMANCE_SUMMARY
+Measured against Redis 8.4 on one 14-core Mac, with the load generator on the same machine
+([docs/benchmarks.md](docs/benchmarks.md) has the method, every number, and how to run them):
+
+- **Small values:** with commands pipelined over many connections, vapor answers 1.2 to 4.4 times
+  as many as Redis, because it runs them on every core: up to 2.2 million `SET`s and 10 million
+  `GET`s a second. One command at a time, both are held to the same 190,000 a second by the
+  machine. On a single connection with a deep pipeline, Redis is faster.
+- **Large values:** 64 MiB and 1 GiB values go up at 9 to 14 GiB/s and come down at 9 to
+  10 GiB/s, against Redis's 7 to 8.5. 1 MiB uploads are slower than Redis's, by about half
+  because of `MIMALLOC_PURGE_DELAY=0`.
+- **Other clients during large transfers:** with four 64 MiB transfers running, a `PING` takes
+  what it takes an idle server on the same machine (1.1 ms there), against 4.2 ms in Redis. With
+  one transfer it takes about 1 ms in both, where an idle server takes 0.04 ms; that's a known
+  problem in vapor, with a fix measured in the benchmarks.
+- **Expiring blobs:** vapor holds exactly the blobs that haven't expired, and its memory comes
+  back down with them.
+
+`SET` throughput stops scaling at about 2.2 million a second; the benchmarks show where the time
+goes and a fix that doubled it in-process.
+
+## How it's tested
+
+- **Against Redis itself.** Every command has differential tests that send the same commands,
+  error cases included, to vapor and to a real Redis 7.4, and compare the replies byte for byte.
+- **Valkey's test suite.** A subset of Valkey 7.2.17's own tests runs against a built vapor in
+  CI: 277 tests run and pass, and 191 are skipped by a list that gives the reason for each (data
+  types vapor doesn't have, tests that need Redis's debugging commands or replication, and the
+  like). `tests/conformance/` has the list.
+- **Real clients.** ioredis, redis-py and go-redis connect to a built vapor in CI, over RESP2 and
+  RESP3, and round-trip values (a 32 MiB one whole and in parts), pipelines, transactions and
+  `WATCH`, expiry and `SCAN`.
+
+[docs/design.md](docs/design.md#testing) has the rest.
 
 ## Commands
 
