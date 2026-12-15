@@ -1,0 +1,5 @@
+# Pinned so a new stable release can't fail CI with new lints. Bump it on purpose.
+[toolchain]
+channel = "1.96.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

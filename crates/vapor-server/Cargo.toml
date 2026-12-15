@@ -1,0 +1,32 @@
+[package]
+name = "vapor-server"
+description = "The vapor server: connections, commands and configuration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vapor"
+path = "src/main.rs"
+
+[dependencies]
+vapor-resp.workspace = true
+vapor-store.workspace = true
+
+bytes.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

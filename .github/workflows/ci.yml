@@ -1,0 +1,67 @@
+name: CI
+
+# Checks formatting, lints and tests for every pull request. Require the "CI result" check in
+# branch protection: it sums up the other jobs, so the required check keeps its name as jobs are
+# added.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  # A new push to a PR replaces the run for the old one.
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Format, lint and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # With no toolchain named, rustup installs the one rust-toolchain.toml pins, with its
+      # components.
+      - name: Setup Rust
+        run: rustup toolchain install
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      # Each check step runs even if one before it failed, so one run reports every failure.
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all --check
+
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked
+
+  result:
+    name: CI result
+    needs: [checks]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          if [[ " $RESULTS " == *" failure "* || " $RESULTS " == *" cancelled "* ]]; then
+            exit 1
+          fi

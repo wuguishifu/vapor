@@ -1,0 +1,19 @@
+[package]
+name = "vapor-resp"
+description = "RESP2 and RESP3 encoding and incremental decoding for vapor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

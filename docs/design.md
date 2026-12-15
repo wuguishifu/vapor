@@ -1,0 +1,626 @@
+# vapor design
+
+vapor is an in-memory key-value store that speaks the Redis protocol and stores values of any size
+that fits in memory. Existing Redis clients work unchanged, and moving a huge value never stalls
+other clients.
+
+This document is the contract the code is built against. A change that alters behavior or an
+interface described here updates this document in the same pull request.
+
+- [Goals](#goals)
+- [Rules every change keeps](#rules-every-change-keeps)
+- [Workspace](#workspace)
+- [Protocol](#protocol-vapor-resp)
+- [Values](#values-vapor-store)
+- [Keyspace](#keyspace-vapor-store)
+- [Server](#server-vapor-server)
+- [Memory limit](#memory-limit)
+- [Commands](#commands)
+- [Differences from Redis](#differences-from-redis)
+- [Testing](#testing)
+- [CI and releases](#ci-and-releases)
+- [Build plan](#build-plan)
+- [Later](#later)
+
+## Goals
+
+1. **Redis on the wire.** RESP2 and RESP3, Redis's command names, arguments, replies and error
+   strings, for the commands vapor implements. A command vapor doesn't implement gets the error
+   Redis gives for an unknown command.
+2. **Values of any size.** A value is limited by `maxmemory`, not by a protocol cap or by needing
+   one contiguous allocation.
+3. **Large values don't stall anyone.** A multi-gigabyte upload or download costs other clients
+   nothing but the memory and bandwidth it uses.
+4. **Expiry that gives memory back.** The first user of vapor keeps blobs for two to five minutes.
+   Keys expire on time, and the memory they held returns to the operating system.
+
+Not in the first version: data types other than strings, pub/sub, scripting, persistence,
+replication, cluster, ACLs beyond one password, TLS. A restart empties the store.
+
+## Rules every change keeps
+
+These are what make goal 3 true. Review every change against them.
+
+1. **A lock is never held across an `await`.** Store locks aren't `Send`, so the compiler
+   enforces this for anything spawned on the runtime. Don't work around it.
+2. **Nothing done under a lock scales with a value's size.** Under a lock a command moves
+   pointers: it clones a `Blob` (O(1)), swaps one in, or splices chunks. The most it may copy is
+   the bytes of a small argument (at most the large-argument threshold) plus a chunk or two.
+   Freeing counts too: a value removed under a lock is dropped after the lock is released.
+3. **A large value is never buffered whole outside the store.** It goes from the socket into
+   chunks and from chunks to the socket. The connection's read and write buffers stay small.
+4. **Memory is counted when allocated and uncounted when freed**, by the thing that owns the
+   allocation, so `used` can't drift from the truth.
+5. **Replies and errors match Redis byte for byte** wherever vapor implements the command. When
+   in doubt, ask a real Redis (see [Testing](#testing)).
+6. **No `unsafe`** without a `SAFETY` comment and a reason the safe way won't do. The workspace
+   denies it by default.
+
+## Workspace
+
+```
+crates/
+  vapor-resp/     RESP2/RESP3 encoding and incremental decoding. No I/O.
+  vapor-store/    Values, keyspace, expiry, memory accounting. No I/O, no async.
+  vapor-server/   tokio networking, commands, configuration. Builds the `vapor` binary.
+docs/design.md    This file.
+Dockerfile        The one recipe for the binary and the image (see "CI and releases").
+```
+
+The interfaces between the crates started as stubs with doc comments, written before the
+implementations. The doc comments say what each item guarantees. An implementation may reshape a
+signature when it has to; it then updates the callers and this document.
+
+Dependencies are declared once in the root `Cargo.toml` (`[workspace.dependencies]`) and crates
+opt in with `workspace = true`. The toolchain is pinned in `rust-toolchain.toml`.
+
+## Protocol (`vapor-resp`)
+
+### Requests
+
+Clients send a command as a RESP array of bulk strings, or as an inline command: one line of
+space-separated words, with Redis's quoting rules (`"..."` with `\n`, `\xHH` and similar escapes,
+and `'...'`). `RequestDecoder` turns both into the same events:
+
+```
+Start { argc }                    a command with argc arguments follows (argc >= 1)
+Arg(Bytes)                        a whole argument, at most large_arg_threshold bytes
+LargeArg { len }                  an argument longer than that: the caller takes its bytes
+```
+
+The decoder is incremental. `decode(&mut BytesMut)` returns `Ok(None)` when the buffer doesn't
+hold a whole event yet and leaves the unfinished bytes in place. It must give the same events
+however the input is split across reads.
+
+**Large arguments.** For an argument longer than `Limits::large_arg_threshold` the decoder consumes
+the `$<len>\r\n` line and returns `LargeArg { len }`. The caller then takes exactly `len` bytes
+from the stream itself (what's left in the buffer first, then the socket) and calls `decode`
+again, which consumes the two bytes after the payload. Like Redis, the decoder doesn't check that
+those two bytes are `\r\n`. This hand-off is what lets the server read a huge value straight into
+the store.
+
+**What Redis does that the decoder also does:**
+
+- `*0`, `*-1` and blank lines are skipped with no event and no reply.
+- A `*<count>` over `max_args`, or not a number: `invalid multibulk length`.
+- A `$<len>` that's negative, not a number, or over `max_bulk_len`: `invalid bulk length`.
+- An argument that doesn't start with `$`: `expected '$', got '<char>'`.
+- A header line or inline command longer than `max_inline_len` (64 KiB) with no line end:
+  `too big mbulk count string`, `too big bulk count string`, `too big inline request`.
+- Inline quotes that don't pair: `unbalanced quotes in request`.
+
+After any of these the server replies `-ERR Protocol error: <message>` and closes the connection.
+
+`Limits::UNAUTHENTICATED` (10 arguments of 16 KiB) applies until a connection authenticates, when
+a password is set. It's Redis's rule, and it means a stranger can't make the server hold much.
+
+### Replies
+
+The server writes replies with the functions in `vapor_resp::encode`, each appending to a
+`BytesMut`. A reply is never built as a tree in this crate, because a bulk string may be a value
+far too large to hold: the server writes `bulk_header(len)`, then the value's chunks, then `CRLF`.
+
+Functions that take a `Protocol` write the RESP3 form on a RESP3 connection and Redis's RESP2
+stand-in otherwise:
+
+| Function | RESP3 | RESP2 |
+|---|---|---|
+| `simple_string`, `error`, `integer`, `bulk_string`, `bulk_header`, `array_header` | same in both | |
+| `null` | `_` | `$-1` |
+| `null_array` | `_` | `*-1` |
+| `map_header(pairs)` | `%pairs` | `*2·pairs` |
+| `set_header(len)` | `~len` | `*len` |
+| `push_header(len)` | `>len` | not sent (RESP3 only) |
+| `double` | `,1.5`, `,inf`, `,-inf`, `,nan` | bulk string, formatted as Redis does (`%.17g`) |
+| `boolean` | `#t` / `#f` | `:1` / `:0` |
+| `verbatim_string(format, text)` | `=<len>\r\n<fmt>:<text>` | bulk string of `text` |
+| `big_number` | `(<digits>` | bulk string |
+
+`error` writes any `\r` or `\n` in the message as a space, so an error can't break the framing.
+
+### The client side
+
+`Value`, `decode_value` and `encode_command` are for tests and tools that talk to a server. They
+parse every RESP2 and RESP3 type. vapor's own test client is built on them, so the tests don't
+depend on a third-party client's idea of the protocol.
+
+## Values (`vapor-store`)
+
+A value is a `Blob`: a run of bytes held in chunks. What `Blob` guarantees is on the type's doc
+comment; this is how it's meant to work.
+
+```
+Blob    { inner: Arc<Inner> }                   clone = bump one reference count
+Inner   { chunks: Vec<Arc<Chunk>>, ends: Vec<u64>, memory: Arc<Memory> }
+Chunk   { bytes, with capacity <= chunk_size }   uncounted from Memory when dropped
+```
+
+- **Chunks vary in length**, from 1 byte to `chunk_size` (1 MiB by default). `ends` holds running
+  totals, so the chunk for a byte offset is a binary search away. Chunks vary so that one value
+  can be spliced into another by moving chunks; fixed-size chunks would mean shifting every byte
+  after the splice.
+- **A small value is one chunk of exactly its size.** A value written with a known length (a
+  `SET`) gets full chunks and one exact-size tail.
+- **Copy on write, at two levels.** Changing a `Blob` whose `Inner` is shared (a reader, or a
+  clone) first copies the vector of chunk pointers, not the chunks. Changing a chunk that's
+  shared copies that chunk. So a download in flight keeps the bytes it started with, and the
+  writer pays for at most the chunks it touches.
+- **Small appends are amortized.** `append(&[u8])` fills the last chunk's spare capacity, growing
+  it geometrically up to `chunk_size`, then starts new chunks. A million one-byte `APPEND`s cost
+  about what one large one does.
+- **Large appends and overwrites move chunks.** `append_blob` and `write_blob_at` take the other
+  blob's chunks. They copy only the chunks the seam cuts through, and may leave a short chunk at
+  each seam. Nothing compacts those yet.
+- **`write_at` past the end fills the gap with zeros**, as `SETRANGE` requires. The zeros are
+  real chunks and count against the limit.
+
+`BlobReader` implements `bytes::Buf` over a blob or a range of one, so the server can hand it to
+a vectored write. It holds the chunks it still has to send and nothing else.
+
+`BlobWriter` builds a blob of a known length. The server reads from the socket straight into
+`buf()`, which is the unfilled rest of the current chunk and never longer than what the value
+still needs. Chunks are allocated zeroed, so this needs no `unsafe`, and are paid for from the
+`Reservation` the writer was given.
+
+### Memory accounting
+
+`Memory` is one counter and one limit per store. Counted in it:
+
+- every chunk, by capacity, from allocation until its last reference is dropped;
+- every key, and a fixed estimate of the bookkeeping per key;
+- reservations for values still arriving.
+
+A chunk shared between values counts once. A value that's deleted while a client is downloading it
+stays counted until that download finishes, because the memory really is still in use.
+
+`chunk_size` lives in `Memory` so tests can make it tiny (16 bytes, say) and push small values
+across chunk boundaries. Property tests for `Blob` do exactly that, against a `Vec<u8>` model.
+
+## Keyspace (`vapor-store`)
+
+```
+Store   { dbs: [Db; databases], memory, clock, gate, policy, stats }
+Db      { shards: [Mutex<Shard>; N] }                N is a power of two
+Shard   { entries: key -> Entry, deadlines: ordered set of (expires_at, key) }
+Entry   { value: Value, expires_at: Option<u64>, last_used }
+```
+
+- **Sharding.** A key's shard comes from the top bits of its 64-bit hash, under a seed chosen at
+  startup. Each shard has its own mutex. The mutex is held for a few pointer operations at a
+  time, so a plain mutex beats a read-write lock here: a read updates `last_used` anyway.
+- **Guards.** `Db::lock(keys)` locks the shards of those keys in index order and returns a
+  `Guard`. Everything a command does through one guard is atomic, which is how `MSET`, `RENAME`
+  and `COPY` are atomic. Locking in a fixed order is why two multi-key commands can't deadlock.
+  A command takes one guard at a time and never calls `Store::reserve` or `ensure_memory` while
+  holding one, since those lock shards to make room.
+- **Deferred frees.** A guard keeps every value it removes or replaces and drops them after it
+  has released its locks (rule 2).
+- **The time.** A guard reads the clock once when it's made. Every decision about expiry within
+  one command uses that one reading.
+
+### Expiry
+
+Times are milliseconds since the Unix epoch on the wall clock, as in Redis: clients set and read
+absolute deadlines. `Clock` exists so tests use a `ManualClock` and never sleep.
+
+- **Lazily.** Every `Guard` accessor first removes the key if its time has come. No command ever
+  sees an expired key.
+- **By a sweep.** Each shard keeps its keys with an expiry in deadline order. `sweep_expired`
+  removes every key that's due, a bounded batch per lock so no lock is held long, and frees the
+  values outside the lock. The server runs it `hz` times a second (10 by default).
+
+Redis samples random keys instead, so an expired key can outlive its deadline until it's sampled.
+vapor removes them in order because an expired blob may be gigabytes. After a sweep, nothing that
+was due at its start remains.
+
+What keeps or clears an expiry is Redis's rule, and belongs to the command: `SET` clears it unless
+given `KEEPTTL`; changing a value in place (`APPEND`, `SETRANGE`, `INCR`) keeps it; `RENAME` and
+`COPY` carry it over; `PERSIST` clears it.
+
+### Scanning
+
+`SCAN` walks keys in order of their 64-bit hash, which is also shard order. The cursor is the
+next hash to look at; 0 starts a scan and 0 comes back when it's done. Keys with equal hashes are
+returned together. A key's hash never changes, so a key that's present for a whole scan is
+returned exactly once, however much the database changes meanwhile. That's a stronger promise
+than Redis's, which allows duplicates. One step costs time in proportion to its shard's size.
+
+`random_key` and eviction need a random entry in O(1), which is why a shard's entries are an
+`indexmap` rather than a plain hash map.
+
+### The gate
+
+`Store::shared()` is held by every command while it runs, and by a sweep. `Store::exclusive()` is
+held by `EXEC` for the length of its transaction. That's the whole of how transactions are
+atomic: nothing else runs while one does. Commands are short (rule 2), so the wait is too.
+
+The gate is one read-write lock. If it ever shows up in a profile, stripe it per thread; nothing
+outside the store would change.
+
+### Watched keys
+
+`WATCH` needs to know whether a key was modified between `WATCH` and `EXEC`. Every path in the
+store that changes, removes or expires a key goes through one internal function, so that the
+transactions pull request can hook it without touching each path.
+
+## Server (`vapor-server`)
+
+One tokio task per connection, on the multi-threaded runtime. Commands from one connection run in
+order; commands from different connections run in parallel.
+
+### Reading a command
+
+```
+loop:
+  decode events from the read buffer
+    Start         -> begin collecting arguments
+    Arg           -> keep it
+    LargeArg      -> accept or refuse it (below), then stream or discard its bytes
+  on a whole command -> dispatch, queue the reply
+  nothing left to decode -> flush replies, then read more from the socket
+```
+
+Flushing only when the buffer has nothing left to decode means a pipeline of a thousand commands
+is answered in a few writes.
+
+**Accepting a large argument.** By the time one arrives the command's name is known. It's
+accepted only if all of these hold:
+
+- the command exists and takes a value at that position (`large_args` in its table entry);
+- the connection is authenticated, or no password is set;
+- `Store::reserve(len)` succeeds.
+
+An accepted argument is read into a `BlobWriter`: first the bytes already in the read buffer,
+then straight from the socket into chunks. A refused argument is read and thrown away, `len` bytes
+exactly, so the connection stays in step; the command then fails with the reason (the unknown
+command or arity error, `NOAUTH`, `OOM`, or the too-large error in
+[Differences from Redis](#differences-from-redis)). Either way nothing is held in memory that
+shouldn't be. A reservation is released when its writer is dropped, so a client that disconnects
+mid-upload gives its room back at once.
+
+Arguments are `Arg::Inline(Bytes)` or `Arg::Large(Blob)`. An inline argument that's stored is
+copied into the store (`Blob::from_slice`), never kept as a slice of the read buffer, which would
+pin the whole buffer.
+
+### Dispatch
+
+In Redis's order, because the order decides which error a client sees:
+
+1. Look the command up. Unknown: `ERR unknown command '<name>', with args beginning with: ...`.
+2. Check arity: `ERR wrong number of arguments for '<name>' command`.
+3. Check authentication: `NOAUTH Authentication required.` unless the command is flagged
+   `NO_AUTH` (`AUTH`, `HELLO`).
+4. For commands flagged `DENY_OOM`, `Store::ensure_memory()`:
+   `OOM command not allowed when used memory > 'maxmemory'.`
+5. Inside `MULTI`, queue the command and reply `QUEUED` (all but `EXEC`, `DISCARD`, `MULTI`,
+   `WATCH`, `QUIT`, `RESET`). A command refused in steps 1 to 4 marks the transaction to abort.
+6. Otherwise take the shared gate and call the handler.
+
+### The command table
+
+```rust
+pub struct CommandSpec {
+    pub name: &'static str,       // lowercase, as Redis's errors and COMMAND print it
+    pub arity: i32,               // Redis's convention: n is exactly n, -n is at least n
+    pub flags: Flags,             // WRITE, READONLY, DENY_OOM, FAST, NO_AUTH, ADMIN, ...
+    pub keys: Keys,               // which arguments are keys: None, Range { first, last, step }
+    pub large_args: LargeArgs,    // which arguments may be large: None, At(&[..]), Every { .. }
+    pub handler: fn(&mut Context<'_>, &[Arg]) -> Reply,
+}
+```
+
+The table is data. It drives dispatch, `COMMAND`, `COMMAND COUNT`, `COMMAND INFO`, `COMMAND DOCS`
+and the compatibility table in the docs. Each family of commands is one module exporting a slice
+of specs, and the registry lists the families. Adding a command touches one family module.
+
+Handlers are synchronous. A handler locks what it needs through `Guard`, does its pointer work,
+and returns a `Reply`. It can't await, so it can't hold a lock across one (rule 1).
+
+### Replies
+
+`Reply` is a small tree: simple string, error, integer, bulk (`Bytes`), blob (`BlobReader`), null,
+array, map, set, and so on. The connection writes it with `vapor_resp::encode`, picking the
+RESP2 or RESP3 form per connection. A blob reply is written as its header, then the reader's
+chunks with vectored writes, then `CRLF`. A blob small enough to fit the write buffer is copied
+into it instead, so a pipeline of small `GET`s is still one write.
+
+The handler has returned and released its locks before any of this happens. A reply holds
+`BlobReader`s, never a guard.
+
+The write buffer is flushed when it passes a high-water mark, and a connection doesn't read its
+next command until then, so a client that sends without reading can't grow it without bound.
+
+### Connection state
+
+Each connection has: an id, the database it selected, its protocol, whether it has authenticated,
+its name and library info (`CLIENT SETNAME`, `CLIENT SETINFO`), its `MULTI` queue, and its
+watched keys. A registry of connections backs `CLIENT LIST`, `CLIENT INFO` and `INFO clients`.
+
+### Configuration
+
+Flags named as Redis names its settings, each also readable from the environment as
+`VAPOR_<NAME>`:
+
+| Flag | Default | |
+|---|---|---|
+| `--bind` | `127.0.0.1` | The Docker image sets `VAPOR_BIND=0.0.0.0` |
+| `--port` | `6379` | |
+| `--requirepass` | none | `AUTH <password>` and `AUTH default <password>` |
+| `--maxmemory` | `0` (no limit) | Accepts `512mb`, `4gb` and plain bytes, as Redis does |
+| `--maxmemory-policy` | `noeviction` | See [Memory limit](#memory-limit) |
+| `--databases` | `16` | |
+| `--hz` | `10` | Expiry sweeps per second |
+| `--timeout` | `0` (never) | Seconds before an idle connection is closed |
+| `--tcp-keepalive` | `300` | |
+| `--maxclients` | `10000` | |
+| `--proto-max-bulk-len` | `0` (no limit) | The longest argument accepted |
+| `--loglevel` | `notice` | `debug`, `verbose`, `notice`, `warning` |
+
+`CONFIG GET` answers for these, plus the handful clients ask about at startup (`save` is empty,
+`appendonly` is `no`). `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `requirepass`,
+`timeout` and `proto-max-bulk-len` while running.
+
+### INFO and versions
+
+`INFO` reports the sections and fields clients and dashboards read: `server`, `clients`,
+`memory`, `stats`, `persistence` (`loading:0`, which ioredis waits for), `replication`
+(`role:master`), `keyspace`.
+
+`redis_version` is `7.4.0`: libraries check it to decide which commands they may use.
+`vapor_version` is the real one, `vapor_server::VERSION`. A release build is given it as the
+`VAPOR_VERSION` environment variable at compile time; any other build reports `0.0.0`.
+
+### Shutdown
+
+On `SIGTERM` or `SIGINT` the server stops accepting connections, lets commands in flight finish,
+and exits. There's nothing to save.
+
+## Memory limit
+
+`maxmemory` is checked in two places, both of which can refuse a write cleanly:
+
+- **Before a large argument is read**: `Store::reserve(len)`. The value's whole size is counted
+  before its first byte is read.
+- **Before a command that adds data runs** (`DENY_OOM`): `Store::ensure_memory()`. As in Redis,
+  this asks "are we over the limit now", so small writes can pass it by a little.
+
+A handler that can grow a value by much more than its arguments (`SETRANGE` with a far offset)
+reserves the growth itself before taking its guard.
+
+When either check finds no room, the store makes room in this order:
+
+1. **Drop every key that has already expired.** This happens under every policy, including
+   `noeviction`: an expired key is already gone as far as any client can tell.
+2. **Evict by the policy**, preferring keys whose memory will actually come back now (a value a
+   client is still downloading frees nothing until that download ends).
+3. **Refuse the write** with `OOM`.
+
+| Policy | Evicts |
+|---|---|
+| `noeviction` (default) | nothing |
+| `allkeys-lru`, `volatile-lru` | the least recently used of a random sample |
+| `allkeys-random`, `volatile-random` | a random key |
+| `volatile-ttl` | the key that expires soonest |
+
+`volatile-*` policies only consider keys with an expiry. LFU policies aren't implemented, and
+`CONFIG SET` refuses them rather than pretending.
+
+**Giving memory back.** Freeing a chunk has to lower the process's resident memory, not just
+vapor's counter. The binary uses mimalloc, and a test checks resident memory after a large batch
+of keys expires. If the allocator holds on to freed chunks, that test is where it shows.
+
+Replacing a value needs room for the new one while the old one still exists. That's by design:
+the old value stays readable until the new one is complete.
+
+## Commands
+
+Each family is one pull request (see [Build plan](#build-plan)) and one module.
+
+**Connection and server.** `PING`, `ECHO`, `HELLO`, `AUTH`, `SELECT`, `QUIT`, `RESET`,
+`CLIENT` (`ID`, `GETNAME`, `SETNAME`, `SETINFO`, `INFO`, `LIST`, `NO-EVICT`, `NO-TOUCH`),
+`COMMAND` (bare, `COUNT`, `INFO`, `DOCS`, `LIST`), `INFO`, `CONFIG` (`GET`, `SET`), `TIME`,
+`SHUTDOWN`. These are what clients send while connecting; a client that gets an error from one
+of them often refuses to start. `ECHO` accepts a large argument and streams it back.
+
+**Strings.** `GET`, `SET` (`NX`, `XX`, `GET`, `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`), `SETNX`,
+`SETEX`, `PSETEX`, `GETSET`, `GETDEL`, `GETEX`, `MGET`, `MSET`, `MSETNX`, `APPEND`, `STRLEN`,
+`GETRANGE`, `SUBSTR`, `SETRANGE`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`.
+
+**Keys and expiry.** `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `RENAME`, `RENAMENX`, `COPY`, `TOUCH`,
+`KEYS`, `SCAN`, `RANDOMKEY`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`,
+`PEXPIREAT` (each with `NX`, `XX`, `GT`, `LT`), `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`,
+`PERSIST`, `OBJECT` (`ENCODING`, `IDLETIME`, `FREQ`, `REFCOUNT`), `MEMORY USAGE`.
+
+**Transactions.** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`.
+
+### Large values with ordinary clients
+
+Most clients hold a whole request or reply in memory, so past a few hundred megabytes the limit
+is the client. Standard commands get around it:
+
+- **Upload in parts:** `APPEND` or `SETRANGE` to a temporary key, with an expiry set on the first
+  part so an abandoned upload cleans itself up, then `RENAME` it into place. `RENAME` is atomic
+  and O(1), and carries the expiry over.
+- **Download in parts:** `STRLEN`, then `GETRANGE` a piece at a time.
+
+## Differences from Redis
+
+Deliberate ones. Anything else that differs is a bug.
+
+- **Values can pass 512 MB.** `proto-max-bulk-len` defaults to no limit. `SETRANGE` and `APPEND`
+  have no 512 MB ceiling.
+- **Only values can be large.** An argument longer than the large-argument threshold (1 MiB) is
+  accepted only where a command takes a value. Anywhere else (a key, an option) the command
+  fails with `ERR Protocol error: argument too large` and the connection stays open.
+- **A download is a snapshot.** A client reading a value gets the bytes it had when the command
+  ran, even if the key changes meanwhile. Redis gives the same answer by making everyone wait.
+- **Commands from different connections run in parallel.** Each command is atomic, and so is
+  each transaction.
+- **Expired keys go in deadline order**, not by sampling, and all of them go before anything is
+  evicted.
+- **`SCAN` never returns a key twice**, and its cursors aren't Redis's numbers.
+- **Nothing is persisted.** `SAVE`, `BGSAVE` and the like are unknown commands.
+- **Memory numbers differ.** vapor counts its own allocations; `used_memory` won't match Redis's
+  for the same data.
+- **`INFO` and `CONFIG` cover a subset** of Redis's fields and settings.
+
+## Testing
+
+- **Unit and property tests** live beside the code. `Blob` and the keyspace are tested against
+  simple models (`Vec<u8>`, a map with deadlines) with random operations and tiny chunks. The
+  request decoder is tested with every way of splitting its input, and with arbitrary bytes.
+- **Integration tests** start a server in the test process on a free port and talk to it with
+  vapor's own test client.
+- **Differential tests** send the same commands to vapor and to a real Redis and compare the
+  replies. They're the answer key for rule 5, and every command pull request adds them for its
+  commands, error cases included. The oracle is the `redis:7.4` image: CI runs it as a service
+  container, and locally the harness starts it with Docker, or uses the server at
+  `VAPOR_ORACLE_ADDR`. Without an oracle the tests are skipped locally and fail in CI
+  (`VAPOR_REQUIRE_ORACLE=1`).
+- **Large-value tests** use small chunk and threshold settings to cross every boundary cheaply,
+  plus a few real ones (hundreds of megabytes) that check a slow download doesn't delay other
+  clients and that memory comes back.
+- **Conformance.** A subset of Valkey's own test suite runs against vapor, and real clients
+  (ioredis, redis-py, go-redis) connect and round-trip values.
+
+Run before pushing, and in CI:
+
+```
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+## CI and releases
+
+### `ci.yml`
+
+On every pull request: format, lint and test, plus a build of the Docker image that runs
+`vapor --version` in it. The "CI result" job sums the others up, and is the one check to require
+in branch protection.
+
+### `release.yml`
+
+Two tracks share one workflow:
+
+- **Every merge to `main`** releases a patch version, marked as a prerelease.
+- **Running it by hand** (from `main` only) releases a stable version, bumped by the amount
+  chosen (`major`, `minor` or `patch`), with notes listing the pull requests merged since the
+  last stable release.
+
+How it works:
+
+- The version comes from `wuguishifu/version-bump-workflow@v1` with the prefix `v`, counting from
+  the latest `vX.Y.Z` tag. It's computed once, in the first job.
+- One concurrency group, never cancelled: two runs computing versions at once would pick the same
+  one.
+- `skip-release` or `no-deploy` in the merge commit's message skips that merge's release. Changes
+  to documentation alone don't trigger one.
+- **Build** runs once per architecture (amd64 and arm64, each on a native runner). It builds the
+  `Dockerfile`'s binary stage with `VAPOR_VERSION` set, takes the static binary out of it, runs it
+  to check it reports that version, and uploads it as `vapor-<version>-linux-<arch>.tar.gz` with
+  a checksum. Nothing is published.
+- **Release** runs once every build has passed. It builds the multi-architecture image from those
+  same binaries, pushes it to `ghcr.io/wuguishifu/vapor`, then creates the GitHub release with the
+  tarballs attached. Creating the release creates the tag the next version counts from, so it's
+  the last step: if anything before it fails, a re-run computes the same version.
+- **Cleanup** deletes the build artifacts once the release is out.
+
+Image tags:
+
+| Tag | Moves on |
+|---|---|
+| `X.Y.Z` | never (one per release) |
+| `edge` | every release |
+| `latest`, `X.Y` | stable releases |
+
+The version number alone doesn't say whether a release is stable: `0.1.2` can be a prerelease and
+`0.1.3` stable. GitHub's prerelease flag and the moving tags carry that.
+
+### `Dockerfile`
+
+One file builds the binary and the image. Its binary stage compiles a static musl build; its
+final stage is `scratch` plus the binary. A build argument swaps the binary stage for prebuilt
+binaries, which is how the release job assembles the image without compiling again. So `docker
+build .` on a laptop, the image CI builds for a pull request, and a release all use one recipe.
+
+## Build plan
+
+Pull requests are squash-merged, and each title is a conventional commit in lowercase.
+
+| # | Pull request | Needs |
+|---|---|---|
+| 0 | `chore: scaffold workspace, ci and design doc` | |
+| 1 | `ci: add release workflow and docker image` | 0 |
+| 2 | `feat(resp): add resp2/resp3 codec` | 0 |
+| 3 | `feat(store): add chunked values and memory accounting` | 0 |
+| 4 | `feat(store): add keyspace, expiry and databases` | 3 |
+| 5 | `feat(server): add connections, dispatch and handshake commands` | 2, 3 |
+| 6 | `feat(commands): add string commands` | 4, 5 |
+| 7 | `feat(commands): add key and expiry commands` | 4, 5 |
+| 8 | `feat(store): add maxmemory and eviction` | 6 |
+| 9 | `feat(commands): add transactions` | 6, 7 |
+| 10 | `test: add conformance suite and client smoke tests` | 8, 9 |
+| 11 | `perf: add benchmarks and command docs` | 6, 7 |
+
+What each one delivers:
+
+1. **Release workflow and image.** The `Dockerfile`, `.dockerignore`, `release.yml` as described
+   above, and the image-build job in `ci.yml`.
+2. **Codec.** All of `vapor-resp`: the request decoder with inline commands and the large-argument
+   hand-off, every `encode` function in the table above, `Value`, `decode_value` and
+   `encode_command`. Property tests: any split of the input gives the same events; arbitrary bytes
+   never panic; what `encode` writes, `decode_value` reads back, in both protocols.
+3. **Values and memory.** `Memory`, `Reservation`, `Blob`, `BlobReader`, `BlobWriter`. Property
+   tests against a `Vec<u8>` model with tiny chunks. Tests that `used` returns to zero, that
+   shared chunks count once, that a reader keeps its bytes while the blob changes, and that each
+   operation copies no more than the type promises (count copied bytes in test builds).
+4. **Keyspace.** `Store`, `Db`, `Guard`, expiry both ways, `scan`, `random_key`, `flush`, the
+   gate, stats, and the single hook for modified keys. `reserve` and `ensure_memory` only check
+   the limit here; making room comes in 8. Property tests against a model on a `ManualClock`, a
+   threaded stress test of multi-key guards, and a test of the scan guarantee under churn.
+5. **Server.** Configuration, the accept loop, the connection loop with both streaming paths, the
+   command table and registry (with an empty module per family still to come), the connection and
+   server commands, the sweep timer, shutdown, mimalloc, logging. The integration and
+   differential harnesses and their CI wiring. `ECHO` with a large argument exercises streaming
+   in both directions before any data command exists. Adds a `HEALTHCHECK` to the image.
+6. **Strings.** The string commands, with differential tests for each, and large-value tests
+   through `SET`, `GET`, `APPEND`, `GETRANGE` and `SETRANGE`.
+7. **Keys and expiry.** The key and expiry commands, with differential tests, including each
+   rule for what keeps or clears an expiry.
+8. **Memory limit.** Making room in `reserve` and `ensure_memory`: expired keys first, then the
+   policies. `CONFIG SET maxmemory` and `maxmemory-policy`, `INFO memory`, and the resident-memory
+   test.
+9. **Transactions.** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, with Redis's rules for
+   errors while queueing and for what counts as modifying a watched key.
+10. **Conformance.** The Valkey suite subset and the client smoke tests in CI, and fixes for
+    whatever they find.
+11. **Benchmarks and docs.** Throughput against Redis for small values, large-value throughput,
+    and the latency of small commands during a large transfer. The README, and a command table
+    generated from the registry.
+
+## Later
+
+Roughly in the order they're likely to matter: bit operations, an HTTP endpoint for streaming
+blobs in and out, blob-specific commands, a metrics endpoint, TLS, hashes, lists, sets and sorted
+sets, pub/sub, snapshots to disk.
