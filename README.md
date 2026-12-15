@@ -307,24 +307,28 @@ These are deliberate. Anything else that differs is a bug.
 Measured against Redis 8.4 on one 14-core Mac, with the load generator on the same machine
 ([docs/benchmarks.md](docs/benchmarks.md) has the method, every number, and how to run them):
 
-- **Small values:** with commands pipelined over many connections, vapor answers 1.2 to 4.4 times
-  as many as Redis, because it runs them on every core: up to 2.2 million `SET`s and 10 million
-  `GET`s a second. One command at a time, both are held to the same 190,000 a second by the
-  machine. On a single connection with a deep pipeline, Redis is faster.
-- **Large values:** 64 MiB and 1 GiB values go up at 9 to 14 GiB/s and come down at 9 to
-  10 GiB/s, against Redis's 7 to 8.5. 1 MiB uploads are slower than Redis's: 7.4 against
-  10.9 GiB/s on one connection (3.3 when these were measured, with `MIMALLOC_PURGE_DELAY=0`, which
-  the image set then and nothing sets now).
-- **Other clients during large transfers:** with four 64 MiB transfers running, a `PING` takes
-  what it takes an idle server on the same machine (1.1 ms there), against 4.2 ms in Redis. With
-  one transfer it takes 0.05 ms, where an idle server takes 0.04 ms and Redis about 1 ms. Nor
+- **Small values:** with commands pipelined over many connections, vapor answers 1.7 to 5 times
+  as many as Redis, because it runs them on every core: up to 8.5 million `SET`s and 10.5 million
+  `GET`s a second, where Redis stays between 1.7 and 2.5 million. One command at a time, both are
+  held to the same 190,000 a second by the machine. On a single connection with a deep pipeline,
+  Redis is faster, by up to a quarter.
+- **Large values:** 64 MiB and 1 GiB values go up at 11.2 to 14.6 GiB/s and come down at 9.4 to
+  10.3 GiB/s, against Redis's 7.9 to 11.8 up and 5.6 to 8.4 down. 1 MiB uploads are slower than
+  Redis's: 7.6 against 10.3 GiB/s on one connection.
+- **Other clients during large transfers:** with one 64 MiB transfer running, a `PING` takes
+  45 µs at the median, where an idle server on the same machine takes 39 µs and Redis about 1 ms.
+  With four, it takes what it takes the idle server (1.35 ms there), against 4.3 ms in Redis. Nor
   does a connection working through a deep pipeline hold up the others: at the median their
   commands take what an idle server's take.
 - **Expiring blobs:** vapor holds exactly the blobs that haven't expired, and its memory comes
   back down with them.
+- **On Linux**, in Docker Desktop's VM on the same Mac against Redis 7.4, vapor answers up to
+  2.2 times as many unpipelined commands as Redis and 1.7 to 3.9 times as many pipelined ones,
+  and moves 64 MiB values 2.6 to 11 times as fast; Redis is faster on one connection with a
+  pipeline, by 14 to 36%, and ran 13% more transactions a second with four clients.
 
-`SET` throughput stops scaling at about 2.2 million a second; the benchmarks show where the time
-goes and a fix that doubled it in-process.
+On macOS the wall clock gets slower as more threads read it, which vapor does once a command, so
+these numbers understate vapor's reads against Linux on the same cores.
 
 ## How it's tested
 
