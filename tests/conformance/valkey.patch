@@ -1,0 +1,58 @@
+What run.py changes in Valkey's suite after fetching it, each the least that lets a unit run
+against vapor. git apply ignores this text before the first diff.
+
+- test_helper.tcl: line-buffer standard output, so the run's progress shows as it happens when
+  it goes to a pipe rather than a terminal.
+- server.tcl: every unit starts with FUNCTION FLUSH, and vapor has no functions. Failing there
+  would end the unit before its first test.
+- keyspace.tcl: the COPY tests for lists set list-max-listpack-size outside any test, and
+  failing there would end the unit, losing the tests of MOVE, RANDOMKEY and KEYS after it. The
+  list tests themselves are skipped (skiplist.txt, "data types").
+
+diff --git a/tests/support/server.tcl b/tests/support/server.tcl
+index d9efceb..823f787 100644
+--- a/tests/support/server.tcl
++++ b/tests/support/server.tcl
+@@ -374,7 +374,7 @@ proc run_external_server_test {code overrides} {
+     }
+ 
+     r flushall
+-    r function flush
++    catch {r function flush}
+ 
+     # store overrides
+     set saved_config {}
+diff --git a/tests/test_helper.tcl b/tests/test_helper.tcl
+index 8a4d211..66a99ac 100644
+--- a/tests/test_helper.tcl
++++ b/tests/test_helper.tcl
+@@ -3,6 +3,7 @@
+ # more information.
+ 
+ set tcl_precision 17
++fconfigure stdout -buffering line
+ source tests/support/redis.tcl
+ source tests/support/aofmanifest.tcl
+ source tests/support/server.tcl
+diff --git a/tests/unit/keyspace.tcl b/tests/unit/keyspace.tcl
+index b424212..ed53846 100644
+--- a/tests/unit/keyspace.tcl
++++ b/tests/unit/keyspace.tcl
+@@ -246,7 +246,7 @@ start_server {tags {"keyspace"}} {
+ 
+ source "tests/unit/type/list-common.tcl"
+ foreach {type large} [array get largevalue] {
+-    set origin_config [config_get_set list-max-listpack-size -1]
++    catch {set origin_config [config_get_set list-max-listpack-size -1]}
+     test "COPY basic usage for list - $type" {
+         r del mylist{t} mynewlist{t}
+         r lpush mylist{t} a b $large c d
+@@ -260,7 +260,7 @@ foreach {type large} [array get largevalue] {
+         r del mylist{t}
+         assert_equal $digest [debug_digest_value mynewlist{t}]
+     }
+-    config_set list-max-listpack-size $origin_config
++    catch {config_set list-max-listpack-size $origin_config}
+ }
+ 
+     foreach type {intset listpack hashtable} {

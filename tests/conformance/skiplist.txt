@@ -1,0 +1,122 @@
+# The tests of Valkey's suite that run.py doesn't run against vapor, and why.
+#
+# Each group starts with "## name: reason". Its entries are, one per line:
+#   tag:<tag>     every test with that tag (the suite's own tags, such as needs:debug)
+#   <name>        the test with exactly that name
+#   /<regexp>     every test whose name matches
+# A test that fails because vapor is wrong is a bug to fix, never an entry here. run.py fails if
+# an entry skips nothing, so the list can't outlive the tests it was written for.
+
+## debug: vapor has no DEBUG command (the suite's needs:debug tag)
+tag:needs:debug
+
+## replication: vapor has no replication (needs:repl), and these tests read the replication stream to see what a command propagates
+tag:needs:repl
+/propagat
+MULTI / EXEC with REPLICAOF
+exec with write commands and state change
+exec with read commands and stale replica state change
+
+## persistence: vapor keeps nothing on disk, so SAVE, BGSAVE and AOF don't exist (needs:save)
+tag:needs:save
+SAVE - make sure there are all the types as values
+MULTI with SAVE
+
+## data types: vapor has strings only; these use lists, sets, sorted sets, hashes or streams
+MGET against non-string key
+SETRANGE against key with wrong type
+GETRANGE against wrong key type
+Extended SET GET with incorrect type should result in wrong type error
+INCR fails against a key holding a list
+INCRBYFLOAT fails against a key holding a list
+EXPIRE - write on expire should work
+MULTI / EXEC basics
+DISCARD
+MULTI where commands alter argc/argv
+EXEC fail on WATCHed key modified by SORT with STORE even if the result is empty
+Blocking commands ignores the timeout
+raw protocol response
+raw protocol response - deferred
+raw protocol response - multiline
+Regression for a crash with blocking ops and pipelining
+/^[SHZ]SCAN
+SCAN regression test for issue #4906
+/^COPY basic usage for (list - |\$type set|listpack sorted set|skiplist sorted set|listpack hash|hashtable hash|stream)
+/^(ZUNIONSTORE|XREAD|EVAL|SORT|SORT_RO|MIGRATE|GEORADIUS) command is marked with movablekeys$
+
+## bit operations: SETBIT, GETBIT and the like aren't implemented yet ("Later" in docs/design.md)
+/^SETBIT
+/^GETBIT
+
+## LCS: not implemented
+/^LCS
+
+## scripting: vapor has no EVAL, FUNCTION or SCRIPT
+/script timeout$
+TOUCH alters the last access time of a key
+TOUCH alters the last access time of a key in no-touch mode
+COMMAND LIST FILTERBY ACLCAT - list all commands/subcommands
+
+## pub/sub: not implemented
+RESET clears Pub/Sub state
+
+## ACL users: vapor has one password for the default user, and no ACL command
+RESET clears authenticated state
+
+## MOVE and SWAPDB: not implemented; vapor's key commands are those under "Commands" in docs/design.md
+/^MOVE 
+/^SWAPDB is able to touch the watched keys
+
+## MONITOR: not implemented
+/^MONITOR 
+RESET clears MONITOR state
+
+## CLIENT subcommands: vapor's CLIENT has ID, GETNAME, SETNAME, SETINFO, INFO, LIST, NO-EVICT and NO-TOUCH ("Commands" in docs/design.md); these use KILL, REPLY or TRACKING
+/^CLIENT KILL 
+/^CLIENT REPLY 
+RESET clears client state
+
+## COMMAND subcommands: no COMMAND GETKEYS or GETKEYSANDFLAGS, and COMMAND DOCS has no arguments ("COMMAND and CLIENT have fewer subcommands" in docs/design.md)
+/^COMMAND GETKEYS
+/^COMMAND DOCS 
+COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
+
+## HELP subcommands: there are none ("COMMAND and CLIENT have fewer subcommands" in docs/design.md)
+Coverage: HELP commands
+
+## settings: CONFIG covers vapor's settings only, and the ones Redis changes while it runs but vapor reads at startup are refused as immutable ("CONFIG SET changes fewer settings" in docs/design.md)
+CONFIG sanity
+CONFIG SET with multiple args
+CONFIG SET rollback on set error
+CONFIG SET rollback on apply error
+CONFIG SET set immutable
+CONFIG GET hidden configs
+CONFIG GET multiple args
+
+## encoding history: OBJECT ENCODING answers from the value, not from how it was made ("OBJECT answers from the value, not its history" in docs/design.md)
+SETRANGE against integer-encoded key
+APPEND modifies the encoding from int to raw
+/^(incr|decr|incrby|decrby) operation should update encoding from raw to int$
+
+# Values may pass 512 MB in vapor. run.py starts it with --proto-max-bulk-len 512mb, as Redis has
+# it, so the tests of that limit run rather than being skipped.
+
+## pipelining backpressure: vapor stops reading a connection while its replies wait to be written, so a client that writes a long pipeline without reading deadlocks. Redis buffers the replies. A design question, raised in pull request 10 of the build plan.
+PIPELINING stresser (also a regression for the old epoll bug)
+
+## valkey: Valkey's own behaviour, which Redis 7.4, vapor's reference, doesn't share (checked against redis:7.4)
+# Redis 7.4 accepts "*3\rx" as a header line; vapor follows it ("Protocol" in docs/design.md).
+Check CRLF when parsing the querybuf
+# Redis 7.4 sends an empty set ("~0") for a command with no subcommands.
+COMMAND INFO subcommands field uses array not set type in RESP3 for commands with no subcommands
+# Valkey 7.2's CLIENT LIST has no watch= field, which Redis 7.4 added. (Its qbuf=26 is Redis's
+# query buffer still holding the command being run; vapor's qbuf is its read buffer, see
+# "Connection state" in docs/design.md.)
+CLIENT LIST
+CLIENT INFO
+
+## INFO sections: vapor's INFO has no cpu, commandstats or errorstats section ("INFO and CONFIG cover a subset" in docs/design.md)
+/^(command|errors) stats for 
+info command with at most one sub command
+info command with one sub-section
+info command with multiple sub-sections
