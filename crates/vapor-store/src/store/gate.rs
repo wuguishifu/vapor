@@ -4,12 +4,13 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::Core;
 use super::shard::{Bin, Garbage};
+use crate::threads;
 
 /// The gate of one store: a read-write lock in stripes. A command takes its thread's stripe
 /// shared, a transaction takes every stripe exclusively, so a transaction still shuts everything
@@ -30,22 +31,11 @@ struct Stripe {
     lock: RwLock<()>,
 }
 
-/// How many threads have been given a stripe so far.
-static THREADS: AtomicUsize = AtomicUsize::new(0);
-
-thread_local! {
-    /// Which stripe this thread takes, of every store's gate, before it's cut down to how many
-    /// that gate has. Threads are numbered as they first take a gate, so the threads of a
-    /// runtime, which start together and stay, get stripes of their own.
-    static STRIPE: usize = THREADS.fetch_add(1, Ordering::Relaxed);
-}
-
 impl Gate {
     pub(super) fn new() -> Gate {
         // Twice as many as there are cores, so that the threads of a runtime with one a core
         // seldom share, and few enough that a transaction taking them all takes microseconds.
-        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-        let stripes = (cores * 2).next_power_of_two().clamp(2, 128);
+        let stripes = threads::stripes().clamp(2, 128);
         let stripe = || Stripe {
             lock: RwLock::new(()),
         };
@@ -65,11 +55,11 @@ impl Gate {
         self.stripes.iter().any(|stripe| stripe.lock.is_locked())
     }
 
-    /// Takes this thread's stripe, shared.
+    /// Takes this thread's stripe, shared: the one its number picks, so the threads of a
+    /// runtime, which are numbered in a row, get stripes of their own.
     fn shared(&self) -> RwLockReadGuard<'_, ()> {
-        // A thread that's shutting down may have lost its number. Any stripe will do.
-        let stripe = STRIPE.try_with(|stripe| *stripe).unwrap_or(0);
-        self.stripes[stripe & (self.stripes.len() - 1)].lock.read()
+        let stripe = threads::number() & (self.stripes.len() - 1);
+        self.stripes[stripe].lock.read()
     }
 
     /// Takes every stripe exclusively, always in the same order, so that two transactions can't

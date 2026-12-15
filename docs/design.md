@@ -182,10 +182,14 @@ comment; this is how it works.
 
 ```
 Blob    { inner: Arc<Inner> }                    clone = bump one reference count
-Inner   { pieces: Vec<Piece>, memory: Arc<Memory> }
+Inner   { pieces: Vec<Piece>, memory }
 Piece   { end: u64, chunk: Arc<Chunk> }          end = the value's length up to this chunk's end
-Chunk   { bytes, with capacity <= chunk_size }   uncounted from Memory when dropped
+Chunk   { bytes, with capacity <= chunk_size,    uncounted from Memory when dropped
+          memory }
 ```
+
+`memory` is a handle on the store's `Memory`: an `Arc<Memory>` that isn't cloned for each value
+and chunk (see [Memory accounting](#memory-accounting)).
 
 - **Chunks vary in length**, from 1 byte to `chunk_size` (1 MiB by default). Each piece holds a
   running total, so the chunk for a byte offset is a binary search away, without touching the
@@ -248,14 +252,14 @@ frees its chunks and gives back the rest of the reservation.
 
 ### Memory accounting
 
-`Memory` is one counter and one limit per store. Counted in it:
+`Memory` is one count and one limit per store. Counted in it:
 
 - every chunk, by capacity, from allocation until its last reference is dropped;
 - every key, and a fixed estimate of the bookkeeping per key (240 bytes, and 48 more while the
   key has an expiry, for its place in the deadline index);
 - reservations for values still arriving.
 
-A chunk counts itself when it's allocated and uncounts itself when it's dropped, so the counter
+A chunk counts itself when it's allocated and uncounts itself when it's dropped, so the count
 follows the allocations however chunks are shared between values, readers and writers. A
 `BlobWriter` takes a chunk's bytes over from its reservation rather than counting them a second
 time. The keyspace counts keys and their bookkeeping with the same two calls
@@ -275,6 +279,85 @@ value of known length doesn't allow for, so it's left.
 
 `chunk_size` lives in `Memory` so tests can make it tiny (16 bytes, say) and push small values
 across chunk boundaries. Property tests for `Blob` do exactly that, against a `Vec<u8>` model.
+
+#### How the count is kept
+
+Every `SET` counts a chunk and uncounts the one it replaces. Kept in one number, the count is
+one cache line that every write on every core has to own for a moment. Measured in-process on
+fourteen cores, that and the reference count described under "Handles" below were what stopped
+writes scaling: `SET` alone peaked at four threads and got slower from there
+([benchmarks](benchmarks.md#where-the-time-goes)). So the count is kept in pieces, which mean
+something only when they're added up:
+
+- **A stripe for each thread.** `Memory` has two stripes for every core (a power of two of them,
+  64 at most), each on cache lines of its own. A thread counts in the one its number picks: the
+  number that picks its stripe of [the gate](#the-gate). It adds what it allocates and takes off
+  what it frees, whichever thread allocated that, so a stripe holds a difference, and is below
+  zero as often as above.
+- **One shared total**, which holds every reservation, and whatever the stripes have moved into
+  it. A stripe moves what it holds there once that's a *batch*: 64 KiB, or less under a limit
+  small enough that the stripes' batches together would come to 1/256 of it
+  (`maxmemory / 256 / stripes`, and never less than a byte). A thread that overwrites small
+  values frees about what it allocates and hardly ever has a batch. One that only adds small
+  keys has one every couple of hundred keys. A megabyte chunk is more than a batch by itself,
+  and is moved as soon as it's counted.
+
+What that keeps, and what it gives up:
+
+- **`Memory::used` is exact whenever nothing is being counted.** It adds the shared total and
+  the stripes up, and every byte counted is in exactly one of them. `used_memory`,
+  `MEMORY USAGE` and every test that counts bytes see the numbers they did with one counter.
+- **While other threads count, a reading can be off by what they counted meanwhile.** Each
+  stripe is read at a slightly different moment, so a value that one thread allocated and
+  another freed during the reading can be seen as one and not the other. That's ordinarily
+  nothing, or a write or two. A reading is taken again, twice at most, if a stripe moved a
+  batch to the shared total while it was taken. However long the reading thread is held up
+  halfway, a reading is never further out than twice what the stripes can hold, which is under
+  1/128 of the limit and at most 8 MiB, and what's in the middle of being counted. One that
+  comes out below zero is read as zero.
+- **The check before a write adds the stripes up only when it has to.** `ensure_memory` asks
+  whether the store is over its limit. No stripe is left holding a batch, so what's counted is
+  within `stripes × (batch − 1)` of the shared total: under 1/256 of the limit, and at most
+  4 MiB. When the shared total is further than that from the limit, it answers the question
+  by itself, from a cache line that's seldom written. When it's closer, the stripes are added
+  up. Either way the answer is the one `used() > maxmemory` would give. A store that sits at
+  its limit, evicting, is always that close, and adds the stripes up a few times for each
+  write that evicts: one load a stripe, next to an eviction's several microseconds.
+- **A reservation is still checked and counted in one step.** `Memory::try_reserve` changes the
+  shared total only if it's still what the check went by, so of several reservations made at
+  once, only as many succeed as fit together. It adds the stripes up under the same rule as the
+  check before a write. Small writes that other threads count while it checks it may or may not
+  see: they don't reserve, and pass the limit by a little whenever they come
+  ([Memory limit](#memory-limit)). If a reservation needs the stripes and the shared total
+  changes under it four times running, which takes a small limit and many writers, it counts
+  its bytes first and takes them back if they don't fit.
+- **A batch in the middle of moving is counted twice, not left out.** A move is two steps. Bytes
+  counted go into the shared total before they leave the stripe, and bytes freed leave the
+  stripe before they come off the shared total. A reading taken between the two errs towards
+  too much, and a reservation towards being refused.
+- **Under a small limit it behaves as one counter does.** When `maxmemory` is under 512 bytes a
+  stripe (16 KiB with 32 of them), a batch is one byte, which no stripe is left holding: the
+  shared total is the whole count, at every moment.
+- **`CONFIG SET maxmemory` changes the batch.** `Memory::set_limit` then visits every stripe
+  and moves what has become a batch or more, so the check before a write can go by the shared
+  total under the new limit at once.
+- **It reads right up to 8 EiB, not 16.** The stripes and the shared total are signed, so that
+  a stripe can hold what was freed. One reservation for more than that is refused, whatever
+  the limit.
+
+**Handles.** Every chunk and every value holds an `Arc<Memory>`, so that it can uncount itself
+wherever it's dropped, and after its store has gone (a download still going when the server
+stops). Cloning that `Arc` for each one and dropping it again wrote to one reference count
+from every core, which cost about as much as the counter did. So a chunk or a value takes its
+`Arc` from the spares its thread keeps (64 at most, all to one `Memory`) and leaves it there
+when it's dropped. A thread that frees about as many values as it makes doesn't touch the
+reference count. One that only makes them clones 16 at a time, and one that only frees them
+drops 32 at a time. A thread's spares go when the thread ends, or when it drops a handle to a
+different `Memory`. Until then they keep the `Memory` alive, which is the count and nothing
+else: 128 bytes a stripe.
+
+A `Memory` that was leaked, and so needed no reference count, would be simpler still. Every
+store ever made would then leave its count behind, and tests make thousands.
 
 ## Keyspace (`vapor-store`)
 
@@ -449,11 +532,12 @@ Gates and guards aren't `Send`, so what a thread holds is a fact about the threa
 keeps it in a thread-local.
 
 The gate is a read-write lock in stripes, two for every core. A command takes one stripe shared:
-its thread's, which threads are given in turn as they first take a gate. A transaction takes
-every stripe exclusively, in order. So commands on different threads don't write to the same
-lock, which is what one lock for all of them came to: sixteen threads of lookups got through an
-eighth of what one thread does alone, where in stripes they get through two and a half times as
-much. A transaction pays for it by taking a few dozen locks, which is microseconds.
+its thread's, by a number that threads are given in turn as they first need one (the memory
+count is striped by the same number). A transaction takes every stripe exclusively, in order.
+So commands on different threads don't write to the same lock, which is what one lock for all
+of them came to: sixteen threads of lookups got through an eighth of what one thread does
+alone, where in stripes they get through two and a half times as much. A transaction pays for
+it by taking a few dozen locks, which is microseconds.
 
 ### Watched keys
 
@@ -821,6 +905,10 @@ off.
   before its first byte is read.
 - **Before a command that adds data runs** (`DENY_OOM`): `Store::ensure_memory()`. As in Redis,
   this asks "are we over the limit now", so small writes can pass it by a little.
+
+Both go by the whole count when the store is near its limit, and by a part of it that's quicker
+to read when the store is far enough away that the rest couldn't change the answer
+([How the count is kept](#how-the-count-is-kept)).
 
 A handler that can grow a value by much more than its arguments (`SETRANGE` with a far offset)
 reserves the growth itself before taking its guard: with the gate held is fine, with a guard

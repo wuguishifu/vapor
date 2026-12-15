@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use super::{Blob, Piece, clamp};
 use crate::chunk::Chunk;
+use crate::memory::Handle;
 use crate::{Memory, Reservation};
 
 /// Builds a [`Blob`] of a known length from bytes as they arrive, with no copy besides the one
@@ -14,7 +15,7 @@ use crate::{Memory, Reservation};
 /// Dropping a writer, finished or not, frees its chunks and gives back what's left of the
 /// reservation.
 pub struct BlobWriter {
-    memory: Arc<Memory>,
+    memory: Handle,
     reservation: Reservation,
     /// The chunks that are full.
     pieces: Vec<Piece>,
@@ -39,7 +40,7 @@ impl BlobWriter {
             "a reservation from a different store"
         );
         BlobWriter {
-            memory: Arc::clone(memory),
+            memory: Handle::new(memory),
             reservation,
             pieces: Vec::new(),
             current: None,

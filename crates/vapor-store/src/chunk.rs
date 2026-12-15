@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::memory::Handle;
 use crate::{Memory, Reservation};
 
 /// A run of a value's bytes in one allocation, of at most the chunk size.
@@ -10,14 +11,16 @@ use crate::{Memory, Reservation};
 /// A chunk counts its capacity in its [`Memory`] from the moment it's allocated until it's
 /// dropped, and recounts when it grows (rule 4 in `docs/design.md`). It owns that count itself,
 /// so however chunks are shared and dropped, by blobs, readers and writers on any thread, the
-/// counter follows the allocations exactly.
+/// counter follows the allocations exactly. It keeps the `Memory` alive to do it, so a chunk
+/// that outlives its store (a download still going when the server stops) uncounts itself
+/// like any other.
 ///
 /// A chunk never reallocates behind the caller's back: adding bytes past its capacity panics, and
 /// only [`grow`](Chunk::grow) changes the capacity. Everything that copies bytes into a chunk goes
 /// through the methods here, which is where test builds count the bytes copied.
 pub(crate) struct Chunk {
     bytes: Vec<u8>,
-    memory: Arc<Memory>,
+    memory: Handle,
 }
 
 impl Chunk {
@@ -51,7 +54,7 @@ impl Chunk {
         memory.count(bytes.capacity() as u64 - paid);
         Chunk {
             bytes,
-            memory: Arc::clone(memory),
+            memory: Handle::new(memory),
         }
     }
 
