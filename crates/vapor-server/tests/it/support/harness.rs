@@ -123,8 +123,8 @@ pub struct Differential {
 
 impl Differential {
     /// Starts vapor with `config` and readies the oracle: emptied, with the settings a test
-    /// could have changed put back, and with vapor's password if `config` sets one (which has
-    /// to be [`PASSWORD`]). `None` if there's no oracle, and the test should be skipped.
+    /// could have changed put back and its counters at zero, and with vapor's password if
+    /// `config` sets one (which has to be [`PASSWORD`]). `None` if there's no oracle, and the test should be skipped.
     pub async fn start(config: Config) -> Option<Differential> {
         let oracle = oracle::addr()?;
         let exclusive = oracle::exclusive(oracle).await;
@@ -143,6 +143,9 @@ impl Differential {
             "FLUSHALL",
             "CONFIG SET maxmemory 0 maxmemory-policy noeviction timeout 0",
             "CONFIG SET proto-max-bulk-len 536870912",
+            // A test's own vapor counts hits, misses and expired keys from zero, and so does
+            // the oracle once it's told to: FLUSHALL leaves its counters as they were.
+            "CONFIG RESETSTAT",
         ] {
             let reply = redis.cmd(reset).await;
             assert!(
