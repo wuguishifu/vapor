@@ -3,7 +3,6 @@
 
 use std::io::{self, Write as _};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
@@ -108,17 +107,21 @@ fn key_name(out: &mut Vec<u8>, n: u64) {
     let _ = write!(out, "key:{n}");
 }
 
-const WARMING: u8 = 0;
-const MEASURING: u8 = 1;
-const STOPPED: u8 = 2;
-
+/// Every connection keeps its own time: it measures from `start + warmup` and stops at the end
+/// of the window, by the clock, with nothing to tell it. A flag set by a timer on the runtime was
+/// how it worked first, and with every worker busy sending and receiving, the timer could go
+/// unserved for minutes.
 pub async fn run(target: &Target, config: &Config) -> io::Result<Outcome> {
-    let phase = Arc::new(AtomicU8::new(WARMING));
     let value: Arc<[u8]> = vec![b'v'; config.size].into();
-    let mut tasks = Vec::new();
+    let mut conns = Vec::new();
     for _ in 0..config.conns {
-        let mut conn = target.connect().await?;
-        let phase = Arc::clone(&phase);
+        conns.push(target.connect().await?);
+    }
+    let start = Instant::now();
+    let from = start + config.warmup;
+    let until = from + config.duration;
+    let mut tasks = Vec::new();
+    for mut conn in conns {
         let value = Arc::clone(&value);
         let config = config.clone();
         tasks.push(tokio::spawn(async move {
@@ -127,8 +130,8 @@ pub async fn run(target: &Target, config: &Config) -> io::Result<Outcome> {
             let mut ops = 0u64;
             let mut key = Vec::new();
             loop {
-                let started_in = phase.load(Ordering::Relaxed);
-                if started_in == STOPPED {
+                let sent = Instant::now();
+                if sent >= until {
                     break;
                 }
                 for _ in 0..config.pipeline {
@@ -144,31 +147,25 @@ pub async fn run(target: &Target, config: &Config) -> io::Result<Outcome> {
                         _ => conn.queue(&[&b"GET"[..], &key]),
                     }
                 }
-                let sent = Instant::now();
                 conn.flush().await?;
+                let measuring = sent >= from;
                 for _ in 0..config.pipeline {
                     conn.reply().await?;
-                    if started_in == MEASURING {
+                    if measuring {
                         latency.record(sent.elapsed());
                     }
                 }
-                // A batch counts if it was sent and answered while measuring.
-                if started_in == MEASURING && phase.load(Ordering::Relaxed) == MEASURING {
+                // A batch counts if it was sent and answered within the window.
+                if measuring && Instant::now() <= until {
                     ops += config.pipeline as u64;
                 }
             }
             io::Result::Ok((ops, latency))
         }));
     }
-    tokio::time::sleep(config.warmup).await;
-    phase.store(MEASURING, Ordering::Relaxed);
-    let start = Instant::now();
-    tokio::time::sleep(config.duration).await;
-    phase.store(STOPPED, Ordering::Relaxed);
-    let elapsed = start.elapsed();
     let mut outcome = Outcome {
         ops: 0,
-        elapsed,
+        elapsed: config.duration,
         latency: Histogram::default(),
     };
     for task in tasks {

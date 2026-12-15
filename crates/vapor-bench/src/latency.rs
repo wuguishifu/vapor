@@ -154,7 +154,10 @@ pub async fn run(target: &Target, config: &Config) -> io::Result<Outcome> {
     }
     if !transfers.is_empty() {
         // Let the transfers get going before the probes start.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // On a thread of its own: busy workers can leave the runtime's timer unserved.
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(500)))
+            .await
+            .map_err(io::Error::other)?;
     }
 
     let mut control_setup = None;
