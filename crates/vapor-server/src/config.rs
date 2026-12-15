@@ -91,6 +91,17 @@ pub struct Config {
     )]
     pub proto_max_bulk_len: u64,
 
+    /// The most zeros one SETRANGE may add between the end of a value and its offset, e.g. 1gb.
+    /// 0 is no limit
+    #[arg(
+        long,
+        env = "VAPOR_SETRANGE_MAX_GAP",
+        default_value = "512mb",
+        value_name = "BYTES",
+        value_parser = parse_memory
+    )]
+    pub setrange_max_gap: u64,
+
     /// Close a client that leaves this many bytes of replies unread, as Redis's setting does:
     /// normal <hard> <soft> <seconds>. 0 is no limit
     #[arg(
@@ -116,6 +127,10 @@ pub struct Config {
     pub tuning: Tuning,
 }
 
+/// The default `setrange-max-gap`. Redis as it comes lets no string past 512 MB, so it never
+/// makes a gap this long, and a `SETRANGE` it accepts isn't refused for its gap here.
+pub const DEFAULT_SETRANGE_MAX_GAP: u64 = 512 * 1024 * 1024;
+
 /// Redis's own bound on `timeout` and `tcp-keepalive`.
 const MAX_TIMEOUT: u64 = i32::MAX as u64;
 
@@ -134,6 +149,7 @@ impl Default for Config {
             tcp_keepalive: 300,
             maxclients: 10000,
             proto_max_bulk_len: 0,
+            setrange_max_gap: DEFAULT_SETRANGE_MAX_GAP,
             client_output_buffer_limit: OutputBufferLimits::default(),
             loglevel: LogLevel::Notice,
             tuning: Tuning::default(),
@@ -522,6 +538,7 @@ pub struct Settings {
     has_password: AtomicBool,
     timeout: AtomicU64,
     proto_max_bulk_len: AtomicU64,
+    setrange_max_gap: AtomicU64,
     output_buffer_limits: RwLock<OutputBufferLimits>,
     /// Whether normal clients have a limit, to check without taking the lock.
     output_limited: AtomicBool,
@@ -535,6 +552,7 @@ impl Settings {
             has_password: AtomicBool::new(false),
             timeout: AtomicU64::new(config.timeout),
             proto_max_bulk_len: AtomicU64::new(config.proto_max_bulk_len),
+            setrange_max_gap: AtomicU64::new(config.setrange_max_gap),
             output_buffer_limits: RwLock::new(limits),
             output_limited: AtomicBool::new(limits.normal.is_set()),
         };
@@ -605,6 +623,15 @@ impl Settings {
 
     pub fn set_proto_max_bulk_len(&self, len: u64) {
         self.proto_max_bulk_len.store(len, Ordering::Relaxed);
+    }
+
+    /// The most zeros one `SETRANGE` may add. 0 is no limit.
+    pub fn setrange_max_gap(&self) -> u64 {
+        self.setrange_max_gap.load(Ordering::Relaxed)
+    }
+
+    pub fn set_setrange_max_gap(&self, len: u64) {
+        self.setrange_max_gap.store(len, Ordering::Relaxed);
     }
 
     /// `client-output-buffer-limit`, for every class.
@@ -679,6 +706,8 @@ mod tests {
             "5",
             "--proto-max-bulk-len",
             "512mb",
+            "--setrange-max-gap",
+            "1gb",
             "--client-output-buffer-limit",
             "normal 64mb 16mb 30",
             "--loglevel",
@@ -700,6 +729,7 @@ mod tests {
                 tcp_keepalive: 60,
                 maxclients: 5,
                 proto_max_bulk_len: 512 << 20,
+                setrange_max_gap: 1 << 30,
                 client_output_buffer_limit: OutputBufferLimits {
                     normal: OutputBufferLimit {
                         hard: 64 << 20,
@@ -729,6 +759,8 @@ mod tests {
             ["--hz", "0"],
             ["--maxclients", "0"],
             ["--proto-max-bulk-len", "1000"],
+            ["--setrange-max-gap", "-1"],
+            ["--setrange-max-gap", "wide"],
             ["--loglevel", "chatty"],
             ["--timeout", "-1"],
             ["--client-output-buffer-limit", "normal 1mb 0"],

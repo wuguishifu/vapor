@@ -344,6 +344,7 @@ enum Change {
     MaxMemorySamples(usize),
     Timeout(u64),
     ProtoMaxBulkLen(u64),
+    SetrangeMaxGap(u64),
     OutputBufferLimits(OutputBufferLimitsChange),
     /// The value is the one vapor always has.
     Nothing,
@@ -452,6 +453,16 @@ const SETTINGS: &[Setting] = &[
             } else {
                 Err("argument must be between 1048576 and 9223372036854775807 inclusive")
             }
+        }),
+    },
+    // vapor's own. Redis has no such setting.
+    Setting {
+        name: "setrange-max-gap",
+        get: |server| number(server.settings.setrange_max_gap()),
+        parse: Some(|value| {
+            config::memory_size(value)
+                .map(Change::SetrangeMaxGap)
+                .ok_or("argument must be a memory value")
         }),
     },
     Setting {
@@ -591,6 +602,7 @@ fn config_set(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
                 server.clients.wake_all();
             }
             Change::ProtoMaxBulkLen(len) => server.settings.set_proto_max_bulk_len(len),
+            Change::SetrangeMaxGap(len) => server.settings.set_setrange_max_gap(len),
             Change::OutputBufferLimits(change) => {
                 server.settings.change_output_buffer_limits(&change);
                 // A connection waiting on its socket may hold more than the new limit allows.

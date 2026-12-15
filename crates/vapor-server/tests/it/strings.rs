@@ -1242,6 +1242,75 @@ async fn setrange_far_past_the_end_is_refused_when_it_does_not_fit() {
     assert_eq!(client.cmd("SETRANGE k 50000 x").await, ":50001\r\n");
 }
 
+const GAP_TOO_LONG: &str = "-ERR string exceeds maximum allowed size (setrange-max-gap)\r\n";
+
+#[tokio::test]
+async fn setrange_refuses_a_gap_longer_than_its_limit() {
+    let config = Config {
+        setrange_max_gap: 5000,
+        ..tiny_config()
+    };
+    let server = TestServer::start(config).await;
+    let mut client = server.connect().await;
+    // It's the gap that's limited, not the offset or the length: from the value's end, or from
+    // nothing for a key that doesn't exist.
+    assert_eq!(client.cmd("SETRANGE new 5001 x").await, GAP_TOO_LONG);
+    assert_eq!(client.cmd("EXISTS new").await, ":0\r\n");
+    assert_eq!(client.cmd("SETRANGE new 5000 x").await, ":5001\r\n");
+    assert_eq!(client.cmd("SETRANGE new 10002 x").await, GAP_TOO_LONG);
+    assert_eq!(client.cmd("STRLEN new").await, ":5001\r\n");
+    assert_eq!(client.cmd("SETRANGE new 10001 x").await, ":10002\r\n");
+    assert_eq!(client.cmd("SETRANGE new 10002 x").await, ":10003\r\n");
+    assert_eq!(client.cmd("SETRANGE new 0 x").await, ":10003\r\n");
+    // A value of its own length, past the limit, leaves no gap. One after a gap does.
+    let long = pattern(9000);
+    let reply = client.cmd(with_value(&["SETRANGE", "long", "0"], &long));
+    assert_eq!(reply.await, ":9000\r\n");
+    let reply = client.cmd(with_value(&["SETRANGE", "late", "5001"], &long));
+    assert_eq!(reply.await, GAP_TOO_LONG);
+    assert_eq!(client.cmd("EXISTS late").await, ":0\r\n");
+    // Nothing to write makes no gap, and the errors that come first still do.
+    assert_eq!(client.cmd("SETRANGE late 999999 \"\"").await, ":0\r\n");
+    assert_eq!(
+        client.cmd("SETRANGE late -1 x").await,
+        "-ERR offset is out of range\r\n"
+    );
+    // It can change while the server runs, and 0 is no limit.
+    client.cmd("CONFIG SET setrange-max-gap 0").await;
+    assert_eq!(client.cmd("SETRANGE late 999999 x").await, ":1000000\r\n");
+    client.cmd("CONFIG SET setrange-max-gap 1").await;
+    assert_eq!(client.cmd("SETRANGE long 9002 x").await, GAP_TOO_LONG);
+    for key in ["new", "long", "late"] {
+        client.cmd(["GETDEL", key]).await;
+    }
+    eventually("everything is freed", || server.memory.used() == 0).await;
+}
+
+/// Out of the box the limit is 512 MB, which Redis's own limit on a string never lets a gap
+/// reach: what Redis refuses for its length vapor refuses for the gap, and what Redis accepts
+/// vapor does too. The commands that are accepted aren't run here, for what they'd allocate.
+#[tokio::test]
+async fn the_default_gap_limit_is_where_redis_s_strings_end() {
+    let mut d = differential!();
+    // vapor's proto-max-bulk-len is its default, 0, and the harness has left Redis's at 512 MB.
+    for offset in ["536870913", "4294967296", "9223372036854775806"] {
+        let command = ["SETRANGE", "k", offset, "x"];
+        assert_eq!(
+            d.redis.cmd(command).await,
+            "-ERR string exceeds maximum allowed size (proto-max-bulk-len)\r\n"
+        );
+        assert_eq!(d.vapor.cmd(command).await, GAP_TOO_LONG);
+    }
+    d.same("EXISTS k").await;
+    assert_eq!(d.server.memory.used(), 0);
+    // With Redis's limit on the length set as well, that one is reached first, and the replies
+    // are the same.
+    d.same("CONFIG SET proto-max-bulk-len 512mb").await;
+    d.same("SETRANGE k 536870912 x").await;
+    d.same("SETRANGE k 536870913 x").await;
+    d.same("SETRANGE k 9223372036854775806 x").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn setrange_holds_up_while_the_value_changes_length_under_it() {
     // Gaps past the threshold are made with no guard held, and the key's length can change

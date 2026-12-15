@@ -883,7 +883,7 @@ a third of that apart, three unanswered and the connection is dropped).
 ### Configuration
 
 Flags named as Redis names its settings, each also readable from the environment as
-`VAPOR_<NAME>`:
+`VAPOR_<NAME>`. `setrange-max-gap` is vapor's own:
 
 | Flag | Default | |
 |---|---|---|
@@ -899,6 +899,7 @@ Flags named as Redis names its settings, each also readable from the environment
 | `--tcp-keepalive` | `300` | |
 | `--maxclients` | `10000` | |
 | `--proto-max-bulk-len` | `0` (no limit) | The longest argument accepted: 0, or at least Redis's minimum of `1mb` |
+| `--setrange-max-gap` | `512mb` | The most zeros one `SETRANGE` may add. `0` is no limit. See [Commands](#commands) |
 | `--client-output-buffer-limit` | `normal 0 0 0` (no limit) | `normal <hard> <soft> <seconds>`: when to close a client that isn't taking its replies. See [Replies](#replies-1) |
 | `--loglevel` | `notice` | `debug`, `verbose`, `notice`, `warning`. The log goes to standard error |
 | `--healthcheck` | | Checks a running server and exits: see [Health check](#health-check) |
@@ -912,10 +913,10 @@ store would otherwise panic on: no databases, or a chunk size of 0.
 once, and gives a name back as it was asked for.
 
 `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `requirepass`,
-`timeout`, `proto-max-bulk-len` and `client-output-buffer-limit` while running, several at once
-if asked, and all of them or none. The first three are the store's own (`Memory::set_limit`,
-`Store::set_maxmemory_policy`, `Store::set_maxmemory_samples`), so there's one copy of each and
-it's the one the store follows.
+`timeout`, `proto-max-bulk-len`, `setrange-max-gap` and `client-output-buffer-limit` while
+running, several at once if asked, and all of them or none. The first three are the store's own
+(`Memory::set_limit`, `Store::set_maxmemory_policy`, `Store::set_maxmemory_samples`), so there's
+one copy of each and it's the one the store follows.
 A `maxmemory` below what's held is acted on before the reply, as Redis does: the store makes room
 down to it by the policy (see [Memory limit](#memory-limit)). Values are
 read as Redis reads them (a memory size goes through a port of its `memtoull`, quirks included)
@@ -1188,6 +1189,15 @@ of them often refuses to start. `ECHO` accepts a large argument and streams it b
   `string exceeds maximum allowed size (proto-max-bulk-len)`. At 0, vapor's default, the limit
   is Redis's largest, 2^63 − 1 bytes, so a length that overflows a `long long` is refused as
   Redis refuses it whatever its limit (`SETRANGE k 9223372036854775807 x`).
+- `SETRANGE` refuses to add more than `setrange-max-gap` zeros, before it allocates any. A few
+  bytes from a client can ask for a gap of any length, and with no `maxmemory` and no
+  `proto-max-bulk-len`, which is how vapor starts, nothing else would stop it. Only the gap is
+  limited: not the offset, the value's length or what's written, so a value of any size can still
+  be uploaded in parts. The default is 512 MB, the longest string Redis allows by default, so no
+  `SETRANGE` that Redis accepts as it comes is refused for its gap. The error is Redis's for a
+  string that's too long, with this setting's name in place of `proto-max-bulk-len`, and that
+  limit is checked first: with both at 512 MB the replies are Redis's. Like the gap itself, it's
+  checked under the guard, again each time the length is looked at.
 - `INCRBYFLOAT` works in the x87's 80-bit extended format, in software
   (`command/strings/long_double.rs`): it reads numbers as glibc's `strtold` does, correctly
   rounded and in hexadecimal too, adds with round to nearest, and prints with `%.17Lf`'s exact
@@ -1266,7 +1276,10 @@ is the client. Standard commands get around it:
 Deliberate ones. Anything else that differs is a bug.
 
 - **Values can pass 512 MB.** `proto-max-bulk-len` defaults to no limit (2^63 − 1 bytes).
-  `SETRANGE` and `APPEND` have no 512 MB ceiling.
+  `SETRANGE` and `APPEND` can make a value of any length.
+- **One `SETRANGE` adds at most `setrange-max-gap` zeros**, 512 MB by default, and is refused with
+  `string exceeds maximum allowed size (setrange-max-gap)` past that. Redis refuses the same
+  offsets by default, for the length of the string (see [Commands](#commands)).
 - **`SETRANGE` far past the end is refused with `OOM`** when the gap doesn't fit under
   `maxmemory`, even if the store was under its limit when the command began. Redis only checks
   the limit before the command, then allocates the gap regardless.
@@ -1331,7 +1344,7 @@ Deliberate ones. Anything else that differs is a bug.
 - **Memory numbers differ.** vapor counts its own allocations; `used_memory` won't match Redis's
   for the same data.
 - **`INFO` and `CONFIG` cover a subset** of Redis's fields and settings.
-- **`CONFIG SET` changes fewer settings.** Only the seven listed under
+- **`CONFIG SET` changes fewer settings.** Only the eight listed under
   [Configuration](#configuration). `bind`, `port`, `hz`, `tcp-keepalive`, `maxclients` and
   `loglevel`, which Redis can change while it runs, are read once at startup, and setting one is
   refused the way Redis refuses `databases`: `can't set immutable config`. The LFU policies are
