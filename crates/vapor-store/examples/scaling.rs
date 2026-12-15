@@ -160,15 +160,17 @@ fn small_key(key: &mut Vec<u8>, n: u64) {
 }
 
 /// `SET`, as dispatch and the handler do it: the limit check, the gate, the value made before
-/// the guard is taken.
-fn set(store: &Store, key: &[u8], value: &[u8]) {
+/// the guard is taken. Returns whether it was let in: one that the limit refused isn't an
+/// operation done.
+fn set(store: &Store, key: &[u8], value: &[u8]) -> bool {
     if store.ensure_memory().is_err() {
-        return;
+        return false;
     }
     let _gate = store.shared();
     let blob = Blob::from_slice(store.memory(), value);
     let mut guard = store.db(0).lock(&[key]);
     guard.set(key, Value::String(blob), Expiry::Clear);
+    true
 }
 
 /// `GET`: the reader is what a reply would hold, and it's dropped once the guard and the gate
@@ -205,12 +207,12 @@ fn small(
                 _ => rng.u32(..4) == 0,
             };
             if write {
-                set(store, &key, value);
+                ops += u64::from(set(store, &key, value));
             } else {
                 get(store, &key);
+                ops += 1;
             }
         }
-        ops += 256;
     }
     ops
 }
@@ -230,28 +232,30 @@ fn handoff(
         key.clear();
         write!(key, "handoff:{pair}:{n}").expect("writing to a Vec");
     };
+    // The key the thread is at, which for an adder is past the ones the limit refused too.
+    let mut n = 0;
     let mut ops = 0;
     if thread.is_multiple_of(2) {
         while !stop.load(Ordering::Relaxed) {
             for _ in 0..64 {
-                name(&mut key, ops);
-                set(store, &key, value);
-                ops += 1;
+                name(&mut key, n);
+                ops += u64::from(set(store, &key, value));
+                n += 1;
             }
             // Told a batch at a time, so the count isn't one more line the pair fights over.
-            added.store(ops, Ordering::Release);
+            added.store(n, Ordering::Release);
         }
     } else {
         while !stop.load(Ordering::Relaxed) {
             let ready = added.load(Ordering::Acquire);
-            if ops == ready {
+            if n == ready {
                 thread::yield_now();
             }
-            while ops < ready {
-                name(&mut key, ops);
+            while n < ready {
+                name(&mut key, n);
                 let _gate = store.shared();
-                store.db(0).lock(&[&key]).remove(&key);
-                ops += 1;
+                ops += u64::from(store.db(0).lock(&[&key]).remove(&key));
+                n += 1;
             }
         }
     }

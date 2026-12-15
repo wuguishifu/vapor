@@ -43,6 +43,25 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
     Duration::try_from_secs_f64(seconds).map_err(|_| format!("{text:?} is out of range"))
 }
 
+/// A duration that something is done again after, which can't be nothing: the loop that waits it
+/// out would never get anywhere.
+pub fn parse_interval(text: &str) -> Result<Duration, String> {
+    match parse_duration(text)? {
+        Duration::ZERO => Err("must be longer than 0".to_owned()),
+        interval => Ok(interval),
+    }
+}
+
+/// How many times a second something is done: a number that leaves a sensible time between one
+/// and the next.
+pub fn parse_rate(text: &str) -> Result<f64, String> {
+    match text.trim().parse::<f64>() {
+        Ok(rate) if (0.001..=1e6).contains(&rate) => Ok(rate),
+        Ok(_) => Err("must be from 0.001 to 1000000 a second".to_owned()),
+        Err(_) => Err(format!("{text:?} isn't a number")),
+    }
+}
+
 /// A size the way the reports write it: `64 B`, `1 MiB`, `1.5 GiB`.
 pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
@@ -132,6 +151,26 @@ mod tests {
             "99999999999999999999gb",
         ] {
             assert!(parse_size(text).is_err(), "{text} was read");
+        }
+    }
+
+    #[test]
+    fn intervals_are_longer_than_nothing() {
+        assert_eq!(parse_interval("10ms"), Ok(Duration::from_millis(10)));
+        for text in ["0", "0s", "0ms", "0.0000000001s", "-1s", "soon"] {
+            assert!(parse_interval(text).is_err(), "{text} was read");
+        }
+    }
+
+    #[test]
+    fn rates_are_numbers_that_can_be_kept_to() {
+        for (text, rate) in [("50", 50.0), ("0.5", 0.5), ("0.001", 0.001), ("1e6", 1e6)] {
+            assert_eq!(parse_rate(text), Ok(rate), "{text}");
+        }
+        for text in [
+            "0", "-5", "nan", "inf", "-inf", "1e-300", "1e300", "", "fast",
+        ] {
+            assert!(parse_rate(text).is_err(), "{text} was read");
         }
     }
 

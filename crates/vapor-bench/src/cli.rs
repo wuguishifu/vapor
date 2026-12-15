@@ -9,7 +9,9 @@ use clap::{Args, Parser, Subcommand};
 use crate::client::Target;
 use crate::histogram::Histogram;
 use crate::report::{Spread, Table};
-use crate::units::{self, latency, parse_duration, parse_size, rate, size};
+use crate::units::{
+    self, latency, parse_duration, parse_interval, parse_rate, parse_size, rate, size,
+};
 use crate::{blobs, large, latency as lat, small};
 
 /// Drives a server that speaks the Redis protocol, and prints what it measured as Markdown.
@@ -124,7 +126,7 @@ pub struct LatencyArgs {
     #[arg(long, default_value_t = 8)]
     pub probes: usize,
     /// How often each probe sends a command
-    #[arg(long, default_value = "10ms", value_parser = parse_duration)]
+    #[arg(long, default_value = "10ms", value_parser = parse_interval)]
     pub interval: Duration,
     /// How long the probes run each time
     #[arg(long, default_value = "10s", value_parser = parse_duration)]
@@ -150,7 +152,7 @@ pub struct TransactionsArgs {
     #[arg(long, default_value_t = 8)]
     pub probes: usize,
     /// How often each probe sends a command
-    #[arg(long, default_value = "10ms", value_parser = parse_duration)]
+    #[arg(long, default_value = "10ms", value_parser = parse_interval)]
     pub interval: Duration,
     /// How long the probes run each time
     #[arg(long, default_value = "10s", value_parser = parse_duration)]
@@ -169,7 +171,7 @@ pub struct BlobsArgs {
     #[arg(long, default_value = "4mb", value_parser = parse_size)]
     pub size: u64,
     /// Blobs written a second
-    #[arg(long, default_value_t = 50.0)]
+    #[arg(long, default_value_t = 50.0, value_parser = parse_rate)]
     pub rate: f64,
     /// Each blob's expiry: the first consumer's two to five minutes, scaled down
     #[arg(long, default_value = "10s", value_parser = parse_duration)]
@@ -178,7 +180,7 @@ pub struct BlobsArgs {
     #[arg(long, default_value = "40s", value_parser = parse_duration)]
     pub duration: Duration,
     /// How often the server's memory is read
-    #[arg(long, default_value = "2s", value_parser = parse_duration)]
+    #[arg(long, default_value = "2s", value_parser = parse_interval)]
     pub sample: Duration,
     /// Connections the writes are spread over
     #[arg(long, default_value_t = 8)]
@@ -703,6 +705,20 @@ mod tests {
     fn the_definition_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn what_would_never_finish_is_refused() {
+        for args in [
+            ["blobs", "--rate=0"],
+            ["blobs", "--rate=-5"],
+            ["blobs", "--rate=nan"],
+            ["blobs", "--sample=0"],
+            ["latency", "--interval=0s"],
+            ["transactions", "--interval=0ms"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?} was accepted");
+        }
     }
 
     #[test]

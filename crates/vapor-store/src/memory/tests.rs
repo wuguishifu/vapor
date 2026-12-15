@@ -597,9 +597,10 @@ fn reservations_keep_to_the_limit_while_small_writes_are_counted() {
     const ROUNDS: usize = 20_000;
     const SMALL: u64 = 300;
 
-    // A batch of one byte, and of 256.
-    for (limit, stripes) in [(10_000, 4), (1 << 18, 4)] {
+    // A batch of one byte, which no stripe is left holding, of a few, and of 256.
+    for (limit, stripes, batch) in [(1_000, 4, 1), (10_000, 4, 9), (1 << 18, 4, 256)] {
         let memory = Memory::with_stripes(limit, 16, stripes);
+        assert_eq!(memory.batch(limit), batch);
         let over = match memory.batch(limit) {
             1 => 0,
             // Twice what the stripes hold at rest, and what the writers are in the middle of.

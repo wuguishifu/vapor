@@ -623,7 +623,7 @@ last in it (defaults, thread, delay 0); the 1 MiB uploads of the three that ran 
   minutes.
 - **The nudge** worked about as well as the thread, but by way of mimalloc's internals.
 - **Downloads and small values don't notice** any of them. The variants with a thread ran up to
-  10% more small `SET`s a second than the two without, on both systems; the two without always ran
+  15% more small `SET`s a second than the two without, on both systems; the two without always ran
   next to each other, so that may be when they ran rather than what they were.
 
 An earlier measurement, on macOS, before any of this (`MIMALLOC_PURGE_DELAY` at 0, unset, and
@@ -798,9 +798,13 @@ values through a reservation, the way an upload does, in GiB/s:
 | `large` | 4 | 111.5 (110.5–111.9) | 111.2 (110.5–112.5) |
 | `large` | 8 | 114.3 (114.2–115.2) | 115.0 (114.9–115.1) |
 
-With a limit that's far away nothing changes: the check before a write goes by the shared total,
-and the result is the first table's to within the noise (it was taken under more of it). At
-the limit every write evicts, which costs several microseconds and is most of each row. One
+With a limit that's far away nothing changes: the check before a write goes by the shared total.
+Its `SET` rows are lower than the first table's because that pass was taken under more noise.
+Run again later, with and without the limit in turn, two passes of three runs each, `SET` at 4, 8
+and 12 threads had medians of 5.3 to 5.5, 10.4 to 10.5 and 12.9 to 13.2 million a second with no
+limit, and 5.8 to 5.9, 10.8 to 11.0 and 14.1 to 14.3 with this one.
+
+At the limit every write evicts, which costs several microseconds and is most of each row. One
 thread does what it did, 0.34 million `SET`s a second either way, so adding the stripes up
 isn't costing anything that shows, and writes scale further than they did: half as many again
 at twelve threads. `handoff` shows that the stripes

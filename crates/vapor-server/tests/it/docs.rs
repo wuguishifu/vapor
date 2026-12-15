@@ -130,7 +130,7 @@ fn render() -> String {
     let mut out = String::new();
     let count: usize = registry::commands()
         .iter()
-        .map(|spec| spec.subcommands.len().max(1))
+        .map(|spec| 1 + spec.subcommands.len())
         .sum();
     let _ = writeln!(
         out,
