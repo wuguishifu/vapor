@@ -94,14 +94,14 @@ fn clients(shared: &Shared, out: &mut String) {
 }
 
 fn memory(shared: &Shared, out: &mut String) {
-    let used = shared.memory.used();
-    let limit = shared.memory.limit();
+    let used = shared.memory().used();
+    let limit = shared.memory().limit();
     fields!(out, "Memory", {
         "used_memory": used,
         "used_memory_human": human(used),
         "maxmemory": limit,
         "maxmemory_human": human(limit),
-        "maxmemory_policy": config::policy_name(shared.settings.maxmemory_policy()),
+        "maxmemory_policy": config::policy_name(shared.store.maxmemory_policy()),
         "mem_allocator": "mimalloc",
     });
 }
@@ -121,6 +121,8 @@ fn persistence(_: &Shared, out: &mut String) {
 fn stats(shared: &Shared, out: &mut String) {
     let totals = shared.totals();
     let stats = &shared.stats;
+    // The store's own counts, added up over its shards without locking any.
+    let keys = shared.store.stats();
     fields!(out, "Stats", {
         "total_connections_received": stats.connections_received.load(Ordering::Relaxed),
         "total_commands_processed": totals.commands,
@@ -128,11 +130,10 @@ fn stats(shared: &Shared, out: &mut String) {
         "total_net_input_bytes": totals.bytes_in,
         "total_net_output_bytes": totals.bytes_out,
         "rejected_connections": stats.rejected_connections.load(Ordering::Relaxed),
-        // The keyspace counts these four. Until it has landed there are no keys to count.
-        "expired_keys": 0,
-        "evicted_keys": 0,
-        "keyspace_hits": 0,
-        "keyspace_misses": 0,
+        "expired_keys": keys.expired_keys,
+        "evicted_keys": keys.evicted_keys,
+        "keyspace_hits": keys.keyspace_hits,
+        "keyspace_misses": keys.keyspace_misses,
         "total_error_replies": totals.error_replies,
     });
 }
@@ -152,10 +153,27 @@ fn cluster(_: &Shared, out: &mut String) {
     });
 }
 
-fn keyspace(_: &Shared, out: &mut String) {
-    // One line for each database that holds a key, as Redis writes them:
-    // `db0:keys=1,expires=0,avg_ttl=0,subexpiry=0`. They come with the keyspace.
+/// One line for each database that holds a key, as Redis writes them:
+/// `db0:keys=1,expires=0,avg_ttl=0,subexpiry=0`.
+///
+/// The counts are read without locking, and like Redis's they include keys whose time has come
+/// but that haven't been removed yet. `avg_ttl` is an estimate Redis makes while it samples keys
+/// to expire. vapor doesn't sample, so it has none to give, and says 0, as Redis does before its
+/// first sample. `subexpiry` counts hashes with fields that expire, of which vapor has none.
+fn keyspace(shared: &Shared, out: &mut String) {
     fields!(out, "Keyspace", {});
+    let store = &shared.store;
+    for index in 0..store.databases() {
+        let db = store.db(index);
+        let keys = db.len();
+        if keys > 0 {
+            let expires = db.expires_len();
+            let _ = write!(
+                out,
+                "db{index}:keys={keys},expires={expires},avg_ttl=0,subexpiry=0\r\n"
+            );
+        }
+    }
 }
 
 /// A number of bytes the way Redis rounds one for people: `1.50K`, `2.00G`.

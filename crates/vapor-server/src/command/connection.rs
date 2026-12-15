@@ -286,9 +286,8 @@ fn select(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
             "ERR value is out of range, value must between -2147483648 and 2147483647",
         );
     }
-    // Once the keyspace has landed the store answers this: `Store::databases`.
     match usize::try_from(index) {
-        Ok(index) if index < ctx.server.config.databases => {
+        Ok(index) if index < ctx.store().databases() => {
             ctx.client.select(index);
             Reply::ok()
         }

@@ -21,6 +21,7 @@ mod info;
 mod large_args;
 mod lifecycle;
 mod server;
+mod store;
 
 // The families still to come. Each pull request that adds one fills in its module here.
 mod keys;

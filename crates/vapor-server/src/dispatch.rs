@@ -30,13 +30,23 @@ pub(crate) fn dispatch(
     refusal: Option<Refusal>,
 ) -> Reply {
     // 1. Does the command exist?
-    let spec = match registry::lookup(args) {
-        Lookup::Found(spec) => spec,
-        Lookup::UnknownCommand => return reject(client, unknown_command(args)),
+    match registry::lookup(args) {
+        Lookup::Found(spec) => run(server, client, spec, args, refusal),
+        Lookup::UnknownCommand => reject(client, unknown_command(args)),
         Lookup::UnknownSubcommand(container) => {
-            return reject(client, unknown_subcommand(container, &args[1]));
+            reject(client, unknown_subcommand(container, &args[1]))
         }
-    };
+    }
+}
+
+/// The rest of dispatch, for a command that exists.
+fn run(
+    server: &Shared,
+    client: &mut Client,
+    spec: &'static CommandSpec,
+    args: &[Arg],
+    refusal: Option<Refusal>,
+) -> Reply {
     client.running(spec);
 
     // 2. Does it have the right number of arguments?
@@ -60,13 +70,14 @@ pub(crate) fn dispatch(
     }
 
     // 4. Is there room for a command that adds data? Like Redis, this asks whether the store
-    //    is over its limit now, so small writes can pass it by a little.
+    //    is over its limit now, so small writes can pass it by a little. A store that is over
+    //    makes what room it can first, which it can only do while its caller holds no guard:
+    //    none is held here.
     //
-    //    Once the keyspace has landed this is `Store::ensure_memory`, which first makes room.
     //    Redis also refuses every command but EXEC, DISCARD, QUIT and RESET here while a
     //    MULTI is being queued, since the queue itself takes memory: that comes with the
     //    transactions.
-    if spec.flags.contains(Flags::DENY_OOM) && server.memory.is_over_limit() {
+    if spec.flags.contains(Flags::DENY_OOM) && server.store.ensure_memory().is_err() {
         return reject(client, Reply::out_of_memory());
     }
 
@@ -94,8 +105,13 @@ pub(crate) fn call(
     spec: &'static CommandSpec,
     args: &[Arg],
 ) -> Reply {
-    // Once the keyspace has landed, the store's shared gate is taken here for as long as the
-    // handler runs (and EXEC, holding the exclusive gate, calls the handlers itself).
+    // Every command runs under the store's shared gate, which is what a transaction shuts
+    // out by taking it exclusively. A thread that holds the gate already gets this one for
+    // nothing, so EXEC, holding the exclusive gate, runs its commands through here too.
+    //
+    // The gate isn't `Send` and nothing here awaits: it's released when this returns, before
+    // any of the reply is written. That's also when what the handler removed is freed.
+    let _gate = server.store.shared();
     let mut ctx = Context {
         client,
         server,
@@ -158,9 +174,117 @@ pub(crate) fn c_string(bytes: &[u8], max: usize) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use bytes::Bytes;
+    use vapor_store::{Blob, Expiry, Value};
 
     use super::*;
+    use crate::client::ClientEntry;
+    use crate::config::Config;
+    use crate::server::Server;
+
+    /// A server that isn't running: nothing sweeps its store but what's under test.
+    async fn server(config: Config) -> Server {
+        let config = Config { port: 0, ..config };
+        Server::bind(config).await.unwrap()
+    }
+
+    fn client() -> Client {
+        let addr = "127.0.0.1:50000".parse().unwrap();
+        Client::new(Arc::new(ClientEntry::new(1, addr, addr, 9, 0)), true)
+    }
+
+    // Two commands the table doesn't have yet: one that adds data, and one that doesn't.
+    static ADDS: CommandSpec =
+        CommandSpec::new("adds", 1, |_, _| Reply::ok()).flags(&[Flags::DENY_OOM]);
+    static READS: CommandSpec = CommandSpec::new("reads", 1, |_, _| Reply::ok());
+
+    /// What a client would be told after running `spec`.
+    fn outcome(server: &Server, client: &mut Client, spec: &'static CommandSpec) -> String {
+        match run(server.shared(), client, spec, &args(&[b"x"]), None) {
+            Reply::Simple(text) | Reply::Error(text) => text.into_owned(),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
+
+    /// The example in the `command` module's documentation, to keep it true.
+    fn strlen(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
+        let key = args[1].bytes();
+        let mut guard = ctx.db().lock(&[key]);
+        match guard.get(key).map(|entry| entry.value) {
+            Some(Value::String(value)) => Reply::Integer(value.len() as i64),
+            Some(_) => Reply::wrong_type(),
+            None => Reply::Integer(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_reads_the_database_its_connection_selected() {
+        static STRLEN: CommandSpec = CommandSpec::new("strlen", 2, strlen);
+        let server = server(Config::default()).await;
+        let store = server.store();
+        let value = Value::String(Blob::from_slice(store.memory(), b"hello"));
+        (store.db(3).lock(&[b"key"])).set(b"key", value, Expiry::Clear);
+
+        let mut client = client();
+        let command = args(&[b"STRLEN", b"key"]);
+        let len = |client: &mut Client| match run(server.shared(), client, &STRLEN, &command, None)
+        {
+            Reply::Integer(len) => len,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(len(&mut client), 0);
+        client.select(3);
+        assert_eq!(len(&mut client), 5);
+        // The lookups were counted, and the gate was let go of each time.
+        let stats = store.stats();
+        assert_eq!((stats.keyspace_hits, stats.keyspace_misses), (1, 1));
+        drop(store.exclusive());
+    }
+
+    #[tokio::test]
+    async fn a_command_that_adds_data_is_refused_while_the_store_is_over_its_limit() {
+        let server = server(Config::default()).await;
+        let memory = server.memory();
+        let mut client = client();
+
+        // Under the limit, and with none, everything runs.
+        assert_eq!(outcome(&server, &mut client, &ADDS), "OK");
+        let held = memory.try_reserve(900).unwrap();
+        assert_eq!(outcome(&server, &mut client, &ADDS), "OK");
+        // The limit comes down to under what's used, as `CONFIG SET maxmemory` can bring it.
+        memory.set_limit(500);
+        assert_eq!(outcome(&server, &mut client, &ADDS), OOM);
+        assert_eq!(outcome(&server, &mut client, &READS), "OK");
+        drop(held);
+        assert_eq!(outcome(&server, &mut client, &ADDS), "OK");
+    }
+
+    #[tokio::test]
+    async fn a_store_over_its_limit_drops_what_has_expired_before_it_refuses() {
+        let server = server(Config::default()).await;
+        let store = server.store();
+        let mut client = client();
+
+        // A key whose time has come and that nothing has removed yet: no timer runs here.
+        let value = Blob::from_slice(store.memory(), &[7; 2000]);
+        let soon = store.now_ms() + 1;
+        (store.db(0).lock(&[b"old"])).set(b"old", Value::String(value), Expiry::At(soon));
+        while store.now_ms() <= soon {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(store.db(0).len(), 1);
+        store.memory().set_limit(1000);
+        assert!(store.memory().is_over_limit());
+
+        assert_eq!(outcome(&server, &mut client, &ADDS), "OK");
+        assert_eq!(store.db(0).len(), 0);
+        assert_eq!(store.memory().used(), 0);
+        assert_eq!(store.stats().expired_keys, 1);
+    }
 
     fn args(words: &[&[u8]]) -> Vec<Arg> {
         words

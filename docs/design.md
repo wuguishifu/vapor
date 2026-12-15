@@ -461,6 +461,15 @@ someone still waits on.
 One tokio task per connection, on the multi-threaded runtime. Commands from one connection run in
 order; commands from different connections run in parallel.
 
+The server owns one `Store`, made from the configuration (`databases`, `maxmemory`,
+`maxmemory-policy`, the chunk size) when it binds. Everything that counts memory counts it in that
+store's `Memory`: uploads, values, and the keys themselves.
+
+A timer task ticks `hz` times a second and calls `Store::sweep_expired` on each tick. The sweep
+runs on a blocking thread (`spawn_blocking`), not on the threads that serve connections, because
+it frees what it removes and that may be gigabytes. The timer waits for a sweep before it starts
+the next, so one that outlasts a tick makes the next late and never doubles up.
+
 ### Reading a command
 
 ```
@@ -481,7 +490,9 @@ accepted only if all of these hold:
 
 - the command exists and takes a value at that position (`large_args` in its table entry);
 - the connection is authenticated, or no password is set;
-- `Store::reserve(len)` succeeds.
+- `Store::reserve(len)` succeeds. A store short of room makes what it can first (see
+  [Memory limit](#memory-limit)). That's done between two reads of the socket, with no guard or
+  gate held and nothing awaited.
 
 An accepted argument is read into a `BlobWriter`: first the bytes already in the read buffer,
 then straight from the socket into chunks. A refused argument is read and thrown away, `len` bytes
@@ -534,7 +545,9 @@ In Redis's order, because the order decides which error a client sees:
    `OOM command not allowed when used memory > 'maxmemory'.`
 5. Inside `MULTI`, queue the command and reply `QUEUED` (all but `EXEC`, `DISCARD`, `MULTI`,
    `WATCH`, `QUIT`, `RESET`). A command refused in steps 1 to 4 marks the transaction to abort.
-6. Otherwise take the shared gate and call the handler.
+6. Otherwise take the shared gate and call the handler. The gate is released when the handler
+   returns, before any of its reply is written, and what the handler removed from the store is
+   freed then. Gates aren't `Send`, and nothing between taking this one and dropping it awaits.
 
 The unknown-command error shows the name and the arguments as Redis's does: the name cut at 128
 bytes, arguments until 128 bytes of them have been shown, each ending at its first NUL byte
@@ -579,10 +592,12 @@ and `complexity`, and `subcommands` for a container. It has no `arguments`. That
 `redis-cli`, which asks for it when it starts.
 
 The handler-facing API is `vapor_server::command`: `Context` (the connection's `Client`, the
-`Shared` server state, the command's own spec), `Arg` with its readers (`bytes`, `int`, `float`,
-`is("NX")`, `to_blob`, `to_reply`), `Options` for walking a command's options, and `Reply` with
-constructors for Redis's standard errors (`Reply::syntax_error()`, `Reply::wrong_type()`,
-`Reply::not_an_integer()` and so on), so that an error's wording lives in one place.
+`Shared` server state, the command's own spec, and the store: `ctx.db()` is the database the
+connection selected and `ctx.store()` the whole keyspace), `Arg` with its readers (`bytes`,
+`int`, `float`, `is("NX")`, `to_blob`, `to_reply`), `Options` for walking a command's options,
+and `Reply` with constructors for Redis's standard errors (`Reply::syntax_error()`,
+`Reply::wrong_type()`, `Reply::not_an_integer()` and so on), so that an error's wording lives in
+one place.
 
 Handlers are synchronous. A handler locks what it needs through `Guard`, does its pointer work,
 and returns a `Reply`. It can't await, so it can't hold a lock across one (rule 1).
@@ -608,7 +623,8 @@ bound. A blob is copied into the write buffer if it's at most 16 KiB.
 
 Each connection has: an id, the database it selected, its protocol, whether it has authenticated,
 its name and library info (`CLIENT SETNAME`, `CLIENT SETINFO`), its `MULTI` queue, and its
-watched keys. A registry of connections backs `CLIENT LIST`, `CLIENT INFO` and `INFO clients`.
+watched keys, as the store's `Watcher`. A registry of connections backs `CLIENT LIST`,
+`CLIENT INFO` and `INFO clients`.
 
 A connection that's open when `CONFIG SET requirepass` sets a password stays authenticated, as in
 Redis: only connections made afterwards have to give it. `RESET` puts a connection back as a new
@@ -647,14 +663,18 @@ Flags named as Redis names its settings, each also readable from the environment
 | `--loglevel` | `notice` | `debug`, `verbose`, `notice`, `warning`. The log goes to standard error |
 | `--healthcheck` | | Checks a running server and exits: see [Health check](#health-check) |
 
-A value that makes no sense (`--hz 0`, a policy vapor doesn't have) is refused at startup.
+A value that makes no sense (`--hz 0`, a policy vapor doesn't have) is refused at startup. A
+`Config` built in code doesn't go through the flags' parsers, so `Server::bind` checks what the
+store would otherwise panic on: no databases, or a chunk size of 0.
 
 `CONFIG GET` answers for these, plus the handful clients ask about at startup (`save` is empty,
 `appendonly` is `no`). Like Redis's, it takes several names and glob patterns, gives each setting
 once, and gives a name back as it was asked for.
 
 `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `requirepass`, `timeout` and
-`proto-max-bulk-len` while running, several at once if asked, and all of them or none. Values are
+`proto-max-bulk-len` while running, several at once if asked, and all of them or none. The first
+two are the store's own (`Memory::set_limit`, `Store::set_maxmemory_policy`), so there's one copy
+of each and it's the one the store follows. Values are
 read as Redis reads them (a memory size goes through a port of its `memtoull`, quirks included)
 and refused in Redis's words. Three things differ, and are listed under
 [Differences from Redis](#differences-from-redis): the other settings are refused as Redis refuses
@@ -694,6 +714,11 @@ holds nothing else that could.
 `keyspace`. The layout is Redis's: sections in Redis's order whatever order they're asked for,
 any number of them by name, and `all`, `everything` and `default` for all of them. Every field
 but `vapor_version` has the name of a field Redis has in the same section.
+
+`expired_keys`, `evicted_keys`, `keyspace_hits` and `keyspace_misses` are `Store::stats`. The
+`keyspace` section has Redis's line for each database that holds a key,
+`db0:keys=2,expires=1,avg_ttl=0,subexpiry=0`, from `Db::len` and `Db::expires_len`. `avg_ttl` is
+always 0: Redis estimates it from the keys it samples to expire, and vapor doesn't sample.
 
 `redis_version` is `7.4.0`: libraries check it to decide which commands they may use. `HELLO`
 answers the same way, with `server` as `redis` and `version` as `7.4.0`, because that reply is
@@ -969,7 +994,7 @@ Pull requests are squash-merged, and each title is a conventional commit in lowe
 | 2 | `feat(resp): add resp2/resp3 codec` | 0 |
 | 3 | `feat(store): add chunked values and memory accounting` | 0 |
 | 4 | `feat(store): add keyspace, expiry and databases` | 3 |
-| 5 | `feat(server): add connections, dispatch and handshake commands` | 2, 3 |
+| 5 | `feat(server): add connections, dispatch and handshake commands` | 2, 4 |
 | 6 | `feat(commands): add string commands` | 4, 5 |
 | 7 | `feat(commands): add key and expiry commands` | 4, 5 |
 | 8 | `feat(store): add maxmemory and eviction` | 6 |
@@ -1000,11 +1025,10 @@ What each one delivers:
    server commands, the sweep timer, shutdown, mimalloc, logging. The integration and
    differential harnesses and their CI wiring. `ECHO` with a large argument exercises streaming
    in both directions before any data command exists. Adds a `HEALTHCHECK` to the image.
-   It needs only `Memory` from the store, so it doesn't wait for 4. Whichever of the two merges
-   second connects them: the server owns the `Store`, handlers reach it through `Context` and
-   run under the shared gate, large arguments are reserved with `Store::reserve`, `DENY_OOM`
-   commands call `Store::ensure_memory`, `SELECT` checks `Store::databases`, and the timer calls
-   `Store::sweep_expired`. Each of those places is marked in the code.
+   Connects the server to the keyspace: it owns the `Store`, handlers reach it through `Context`
+   and run under the shared gate, large arguments are reserved with `Store::reserve`, `DENY_OOM`
+   commands call `Store::ensure_memory`, `SELECT` checks `Store::databases`, the timer calls
+   `Store::sweep_expired`, and `INFO` reports the store's counts.
 6. **Strings.** The string commands, with differential tests for each, and large-value tests
    through `SET`, `GET`, `APPEND`, `GETRANGE` and `SETRANGE`.
 7. **Keys and expiry.** The key and expiry commands, with differential tests, including each

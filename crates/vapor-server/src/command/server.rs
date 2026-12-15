@@ -368,7 +368,7 @@ const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: "maxmemory",
-        get: |server| number(server.memory.limit()),
+        get: |server| number(server.memory().limit()),
         parse: Some(|value| {
             config::memory_size(value)
                 .map(Change::MaxMemory)
@@ -378,7 +378,7 @@ const SETTINGS: &[Setting] = &[
     Setting {
         name: "maxmemory-policy",
         get: |server| {
-            Bytes::from_static(config::policy_name(server.settings.maxmemory_policy()).as_bytes())
+            Bytes::from_static(config::policy_name(server.store.maxmemory_policy()).as_bytes())
         },
         parse: Some(|value| {
             // Redis's message, without the LFU policies, which vapor doesn't have.
@@ -554,8 +554,8 @@ fn config_set(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
     for change in changes {
         match change {
             Change::RequirePass(password) => server.settings.set_requirepass(password),
-            Change::MaxMemory(limit) => server.memory.set_limit(limit),
-            Change::MaxMemoryPolicy(policy) => server.settings.set_maxmemory_policy(policy),
+            Change::MaxMemory(limit) => server.memory().set_limit(limit),
+            Change::MaxMemoryPolicy(policy) => server.store.set_maxmemory_policy(policy),
             Change::Timeout(seconds) => {
                 server.settings.set_timeout_secs(seconds);
                 // Connections waiting on their sockets are waiting with the old timeout.

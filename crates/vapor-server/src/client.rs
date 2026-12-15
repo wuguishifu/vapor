@@ -12,6 +12,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use vapor_resp::Protocol;
+use vapor_store::Watcher;
 
 use crate::command::{Arg, CommandSpec, registry};
 
@@ -45,9 +46,14 @@ pub struct Transaction {
     pub queue: Option<Vec<QueuedCommand>>,
     /// A command was refused while queueing, so `EXEC` has to fail with `EXECABORT`.
     pub aborted: bool,
-    /// The keys `WATCH` named, for `EXEC` to check. What's kept for each is the transactions
-    /// pull request's to decide; so far only the count is used.
-    pub watched: Vec<WatchedKey>,
+    /// What knows whether a key `WATCH` named has changed since: the store's
+    /// [`Watcher`], made by `Store::watcher` at the first `WATCH` and dropped by `UNWATCH`,
+    /// `EXEC` and `DISCARD`. `None` while the connection watches nothing.
+    ///
+    /// Dropping a watcher locks shards, so nothing clears this with a [`Guard`] held.
+    ///
+    /// [`Guard`]: vapor_store::Guard
+    pub watcher: Option<Watcher>,
 }
 
 /// A command waiting for `EXEC`, with its arguments detached from the read buffer
@@ -56,13 +62,6 @@ pub struct Transaction {
 pub struct QueuedCommand {
     pub spec: &'static CommandSpec,
     pub args: Vec<Arg>,
-}
-
-/// A key a connection watches.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WatchedKey {
-    pub db: usize,
-    pub key: Bytes,
 }
 
 impl Transaction {
@@ -191,7 +190,7 @@ impl Client {
     pub fn publish_transaction(&mut self) {
         let mut shown = self.entry.shown.lock();
         shown.multi = self.transaction.queue.as_ref().map(Vec::len);
-        shown.watching = self.transaction.watched.len();
+        shown.watching = self.transaction.watcher.as_ref().map_or(0, Watcher::len);
     }
 
     /// Notes the command about to run, for `CLIENT LIST`'s `cmd=`.
@@ -521,13 +520,13 @@ mod tests {
 
     #[test]
     fn a_transaction_shows_once_published() {
+        let store = vapor_store::Store::new(vapor_store::StoreConfig::default());
         let entry = entry(1);
         let mut client = Client::new(Arc::clone(&entry), true);
         client.transaction.queue = Some(Vec::new());
-        client.transaction.watched.push(WatchedKey {
-            db: 0,
-            key: Bytes::from_static(b"k"),
-        });
+        let mut watcher = store.watcher();
+        store.db(0).lock(&[b"k"]).watch(b"k", &mut watcher);
+        client.transaction.watcher = Some(watcher);
         client.publish_transaction();
         let line = entry.describe(0);
         assert!(line.contains(" flags=x "), "{line}");

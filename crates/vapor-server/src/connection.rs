@@ -282,7 +282,7 @@ impl Connection {
         }
         match self.admit(len) {
             Ok(reservation) => {
-                let mut writer = BlobWriter::new(&self.server.memory, reservation, len);
+                let mut writer = BlobWriter::new(self.server.memory(), reservation, len);
                 // What has been read already comes first.
                 let buffered = (self.read_buf.len() as u64).min(len) as usize;
                 writer.write(&self.read_buf[..buffered]);
@@ -352,11 +352,12 @@ impl Connection {
         if !spec.large_args.allows(index) {
             return Err(Refusal::NotAValue);
         }
-        // Counted before its first byte is read. Once the keyspace has landed this is
-        // `Store::reserve`, which makes room first if it has to.
+        // Counted before its first byte is read. If there's no room the store makes what it
+        // can first, by dropping the keys that have expired. This is between commands, so no
+        // guard or gate is held, and nothing is awaited while the store works.
         self.server
-            .memory
-            .try_reserve(len)
+            .store
+            .reserve(len)
             .map_err(|_| Refusal::OutOfMemory)
     }
 

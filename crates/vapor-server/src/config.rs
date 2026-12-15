@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use vapor_resp::Limits;
-use vapor_store::EvictionPolicy;
+use vapor_store::{EvictionPolicy, StoreConfig};
 
 /// The settings a server starts with. The flags are named as Redis names its settings.
 #[derive(Clone, Debug, PartialEq, clap::Args)]
@@ -120,6 +120,31 @@ impl Default for Config {
             proto_max_bulk_len: 0,
             loglevel: LogLevel::Notice,
             tuning: Tuning::default(),
+        }
+    }
+}
+
+impl Config {
+    /// What the flags' parsers refuse, for a `Config` that was built in code and never went
+    /// through them. The store panics on these.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.databases == 0 {
+            return Err("databases must be at least 1".to_owned());
+        }
+        if self.tuning.chunk_size == 0 {
+            return Err("the chunk size must be at least 1".to_owned());
+        }
+        Ok(())
+    }
+
+    /// How the store is set up for a server with these settings.
+    pub fn store(&self) -> StoreConfig {
+        StoreConfig {
+            databases: self.databases,
+            chunk_size: self.tuning.chunk_size,
+            maxmemory: self.maxmemory,
+            maxmemory_policy: self.maxmemory_policy,
+            ..StoreConfig::default()
         }
     }
 }
@@ -277,7 +302,8 @@ pub fn memory_size(text: &[u8]) -> Option<u64> {
 /// The settings `CONFIG SET` can change while the server runs. Connections read them on every
 /// command, so each is an atomic or behind a lock that's only ever held for a moment.
 ///
-/// `maxmemory` isn't here: it lives in the store's [`Memory`](vapor_store::Memory).
+/// `maxmemory` and `maxmemory-policy` aren't here: they live in the [`Store`](vapor_store::Store),
+/// which is what follows them.
 #[derive(Debug)]
 pub struct Settings {
     /// The password, if one is required.
@@ -286,8 +312,6 @@ pub struct Settings {
     has_password: AtomicBool,
     timeout: AtomicU64,
     proto_max_bulk_len: AtomicU64,
-    /// Until the keyspace owns it.
-    maxmemory_policy: RwLock<EvictionPolicy>,
 }
 
 impl Settings {
@@ -297,7 +321,6 @@ impl Settings {
             has_password: AtomicBool::new(false),
             timeout: AtomicU64::new(config.timeout),
             proto_max_bulk_len: AtomicU64::new(config.proto_max_bulk_len),
-            maxmemory_policy: RwLock::new(config.maxmemory_policy),
         };
         let password = config.requirepass.as_deref().unwrap_or_default();
         settings.set_requirepass(Bytes::copy_from_slice(password.as_bytes()));
@@ -366,14 +389,6 @@ impl Settings {
 
     pub fn set_proto_max_bulk_len(&self, len: u64) {
         self.proto_max_bulk_len.store(len, Ordering::Relaxed);
-    }
-
-    pub fn maxmemory_policy(&self) -> EvictionPolicy {
-        *self.maxmemory_policy.read()
-    }
-
-    pub fn set_maxmemory_policy(&self, policy: EvictionPolicy) {
-        *self.maxmemory_policy.write() = policy;
     }
 }
 

@@ -13,7 +13,12 @@
 //!
 //! fn strlen(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
 //!     let key = args[1].bytes();
-//!     ...
+//!     let mut guard = ctx.db().lock(&[key]);
+//!     match guard.get(key).map(|entry| entry.value) {
+//!         Some(Value::String(value)) => Reply::Integer(value.len() as i64),
+//!         Some(_) => Reply::wrong_type(),
+//!         None => Reply::Integer(0),
+//!     }
 //! }
 //! ```
 //!
@@ -23,8 +28,13 @@
 //! prints them with `COMMAND INFO <name>`, and a slip in them fails that test.
 //!
 //! By the time a handler runs, dispatch has checked the arity and the authentication, and for
-//! a `DENY_OOM` command the memory limit. A handler checks its own arguments and replies with
-//! the errors in [`Reply`], which have Redis's wording.
+//! a `DENY_OOM` command the memory limit, and it holds the store's shared gate. A handler checks
+//! its own arguments and replies with the errors in [`Reply`], which have Redis's wording.
+//!
+//! A handler gets at its keys through a [`Guard`](vapor_store::Guard) on the connection's
+//! database, [`Context::db`], naming every key it will touch when it locks. It takes one guard
+//! at a time and does nothing under it that grows with a value's size: "Keyspace" in
+//! `docs/design.md` has the rules.
 //!
 //! An argument is a value where `large_args` says so. Read those with [`Arg::to_blob`], which
 //! takes a long one as the chunks it arrived in, and everything else with [`Arg::bytes`].

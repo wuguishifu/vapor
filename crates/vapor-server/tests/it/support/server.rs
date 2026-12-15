@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vapor_server::{Config, Server};
-use vapor_store::Memory;
+use vapor_store::{Memory, Store};
 
 use super::Client;
 
@@ -15,6 +15,9 @@ pub struct TestServer {
     pub addr: SocketAddr,
     /// The server's memory counter, to check what a test left counted.
     pub memory: Arc<Memory>,
+    /// The server's keyspace, for a test to look into, or to put keys in before any command
+    /// can.
+    pub store: Arc<Store>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<std::io::Result<()>>,
 }
@@ -30,6 +33,7 @@ impl TestServer {
         let server = Server::bind(config).await.expect("couldn't start vapor");
         let addr = server.local_addr();
         let memory = Arc::clone(server.memory());
+        let store = Arc::clone(server.store());
         let (stop, stopped) = oneshot::channel::<()>();
         // The server also stops if the test ends without stopping it, since that drops `stop`.
         let task = tokio::spawn(server.run(async {
@@ -38,6 +42,7 @@ impl TestServer {
         TestServer {
             addr,
             memory,
+            store,
             stop: Some(stop),
             task,
         }

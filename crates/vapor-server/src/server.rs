@@ -11,8 +11,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
-use tracing::{debug, info, warn};
-use vapor_store::Memory;
+use tracing::{debug, info, trace, warn};
+use vapor_store::{Memory, Store};
 
 use crate::client::{Client, ClientEntry, Clients, Totals};
 use crate::config::{Config, Settings};
@@ -39,13 +39,15 @@ impl Server {
     /// Starts listening on the address in `config`. With port 0 the system picks a free one,
     /// which [`local_addr`](Server::local_addr) then reports.
     pub async fn bind(config: Config) -> io::Result<Server> {
+        config
+            .validate()
+            .map_err(|problem| io::Error::new(io::ErrorKind::InvalidInput, problem))?;
         let listener = TcpListener::bind((config.bind.as_str(), config.port)).await?;
         let addr = listener.local_addr()?;
-        let memory = Memory::new(config.maxmemory, config.tuning.chunk_size);
         let shared = Arc::new(Shared {
             settings: Settings::new(&config),
+            store: Arc::new(Store::new(config.store())),
             config,
-            memory,
             clients: Clients::default(),
             stats: Stats::default(),
             started: Instant::now(),
@@ -64,9 +66,20 @@ impl Server {
         self.shared.addr
     }
 
+    /// The server's data. Tests and programs that embed a server reach it here; commands
+    /// reach it through their [`Context`](crate::command::Context).
+    pub fn store(&self) -> &Arc<Store> {
+        &self.shared.store
+    }
+
     /// The counter of the memory the server's data takes, and its limit.
     pub fn memory(&self) -> &Arc<Memory> {
-        &self.shared.memory
+        self.shared.memory()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
     }
 
     /// Serves clients until `shutdown` resolves or a client sends `SHUTDOWN`. Then it stops
@@ -99,7 +112,7 @@ impl Server {
 
         // No more connections from here on.
         drop(listener);
-        shared.stopping.store(true, Ordering::SeqCst);
+        shared.request_stop();
         // A connection waiting for its client's next command has nothing in flight, and goes
         // at once. One that's running commands or sending a reply finishes that first.
         shared.clients.wake_all();
@@ -115,7 +128,7 @@ impl Server {
             );
         }
         connections.shutdown().await;
-        timer.abort();
+        // The timer stops by itself, once the sweep it may be in the middle of is done.
         let _ = timer.await;
         info!("stopped");
         Ok(())
@@ -129,7 +142,9 @@ pub struct Shared {
     /// The settings the server started with. The ones that can change since are in `settings`.
     pub(crate) config: Config,
     pub(crate) settings: Settings,
-    pub(crate) memory: Arc<Memory>,
+    /// The keyspace. It owns the memory counter and the two settings it follows, `maxmemory`
+    /// and `maxmemory-policy`.
+    pub(crate) store: Arc<Store>,
     pub(crate) clients: Clients,
     pub(crate) stats: Stats,
     pub(crate) started: Instant,
@@ -154,6 +169,11 @@ pub(crate) struct Stats {
 }
 
 impl Shared {
+    /// The counter of the memory the store's data takes, which values are built against.
+    pub(crate) fn memory(&self) -> &Arc<Memory> {
+        self.store.memory()
+    }
+
     /// Milliseconds since the server started. What idle times are measured in.
     pub(crate) fn uptime_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
@@ -274,16 +294,28 @@ pub(crate) fn unix_time() -> Duration {
         .unwrap_or_default()
 }
 
-/// What the server does on a timer, `hz` times a second.
+/// What the server does on a timer, `hz` times a second, until it stops: removes the keys whose
+/// time has come, and measures the rate of commands.
 async fn timer(shared: Arc<Shared>) {
     let mut ticks = tokio::time::interval(Duration::from_secs(1) / shared.config.hz.max(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut rate = Rate::new(shared.totals().commands);
     loop {
-        ticks.tick().await;
-        // The expiry sweep goes here once the keyspace has landed: `Store::sweep_expired`,
-        // run off the async threads (`spawn_blocking`), since a sweep that frees a great
-        // many values takes a while.
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = shared.stop_requested() => return,
+        }
+        // Off the threads that serve connections: a sweep frees what it removes, and what
+        // has expired may be gigabytes. The sweep takes the store's gate itself, a batch at
+        // a time. It's waited for, so there's never more than one, and a sweep that takes
+        // longer than a tick just makes the next one late.
+        let store = Arc::clone(&shared.store);
+        let sweep = tokio::task::spawn_blocking(move || store.sweep_expired());
+        match sweep.await {
+            Ok(0) => {}
+            Ok(removed) => trace!(removed, "removed expired keys"),
+            Err(error) => warn!(%error, "the expiry sweep failed"),
+        }
         rate.sample(&shared);
     }
 }
