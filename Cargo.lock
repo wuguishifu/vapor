@@ -812,6 +812,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vapor-bench"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "fastrand",
+ "tokio",
+ "vapor-resp",
+ "vapor-server",
+]
+
+[[package]]
 name = "vapor-resp"
 version = "0.0.0"
 dependencies = [
