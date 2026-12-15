@@ -63,7 +63,10 @@ crates/
   vapor-resp/     RESP2/RESP3 encoding and incremental decoding. No I/O.
   vapor-store/    Values, keyspace, expiry, memory accounting. No I/O, no async.
   vapor-server/   tokio networking, commands, configuration. Builds the `vapor` binary.
+  vapor-bench/    A load generator for any Redis-protocol server. Not part of the release.
 docs/design.md    This file.
+docs/commands.md  The command reference, generated from the command table.
+docs/benchmarks.md  How vapor compares with Redis, how that was measured, and where the time goes.
 Dockerfile        The one recipe for the binary and the image (see "CI and releases").
 ```
 
@@ -1208,6 +1211,15 @@ Deliberate ones. Anything else that differs is a bug.
   command. All three send `CLIENT SETINFO` while connecting, and on RESP3 `CLIENT
   MAINT_NOTIFICATIONS ON moving-endpoint-type internal-ip`, which vapor refuses as Redis 7.4
   does (`unknown subcommand`); the libraries carry on.
+- **Generated documents.** `docs/commands.md` is generated from the command table, and the
+  configuration table in the README from the flags. A test (`tests/it/docs.rs`) fails when either
+  is stale, and `VAPOR_UPDATE_DOCS=1 cargo test -p vapor-server --test it docs::` regenerates
+  them. A command added to the table changes `docs/commands.md` in the same pull request.
+- **Benchmarks.** `crates/vapor-bench` drives any Redis-protocol server, so one run can be pointed
+  at vapor and at Redis. It doesn't run in CI, but builds and is linted there, and its own logic
+  and each scenario (briefly, against a server in the test process) are tested. `compare.sh` and
+  `compare-docker.sh` beside it run the whole comparison as one command;
+  [benchmarks.md](benchmarks.md) has the method and the results.
 
 Run before pushing, and in CI:
 
@@ -1366,9 +1378,14 @@ What each one delivers:
 10. **Conformance.** The Valkey suite subset (`tests/conformance/`) and the client smoke tests
     (`tests/clients/`), their CI jobs, and fixes for whatever they find, each with a
     differential test. See [Testing](#testing).
-11. **Benchmarks and docs.** Throughput against Redis for small values, large-value throughput,
-    and the latency of small commands during a large transfer. The README, and a command table
-    generated from the registry.
+11. **Benchmarks and docs.** `vapor-bench`, a load generator for any Redis-protocol server, with
+    scenarios for small values (`SET`, `GET` and a mix, across connections and pipelining),
+    large-value throughput, the latency of small commands during large transfers (with an idle
+    control server probed alongside) and while clients run transactions, and the first consumer's stream of expiring blobs, and the
+    scripts that compare vapor with Redis natively and in Docker. The results and a profile of
+    where the time goes in [benchmarks.md](benchmarks.md). The README, and the command reference
+    and the README's configuration table generated from the code, with a test that fails when
+    they're stale.
 
 ## Later
 
