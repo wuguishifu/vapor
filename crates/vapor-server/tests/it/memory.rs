@@ -611,9 +611,20 @@ async fn short_lived_megabyte_blobs_under_noeviction_are_never_refused() {
 
 // Giving memory back to the system.
 
-/// The resident memory of process `pid` in bytes, from `/proc/<pid>/status`. `None` where there's
-/// no `/proc`, which is everywhere but Linux.
+/// The memory process `pid` holds, in bytes: its resident memory on Linux, from
+/// `/proc/<pid>/status`, and its footprint on macOS, from `footprint`. macOS's resident count goes
+/// on counting the pages mimalloc gives back (with `MADV_FREE_REUSABLE`) until the system takes
+/// them, and the footprint doesn't. `None` elsewhere.
 fn resident(pid: u32) -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        let output = std::process::Command::new("footprint")
+            .args(["-f", "bytes", &pid.to_string()])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (_, after) = text.split_once("Footprint: ")?;
+        return after.split_whitespace().next()?.parse().ok();
+    }
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = status
         .lines()
@@ -622,38 +633,54 @@ fn resident(pid: u32) -> Option<u64> {
     Some(kib * 1024)
 }
 
-/// The allocator's settings the image runs the binary with: every `MIMALLOC_*` variable the
-/// Dockerfile sets. Read from there so the test runs what the image runs.
-fn image_allocator_settings() -> Vec<(String, String)> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Dockerfile");
-    let dockerfile = std::fs::read_to_string(path).expect("the Dockerfile");
-    let settings: Vec<(String, String)> = dockerfile
-        .lines()
-        .filter_map(|line| line.strip_prefix("ENV "))
-        .flat_map(str::split_whitespace)
-        .filter(|setting| setting.starts_with("MIMALLOC_"))
-        .filter_map(|setting| setting.split_once('='))
-        .map(|(name, value)| (name.to_owned(), value.to_owned()))
-        .collect();
-    assert!(!settings.is_empty(), "the image sets nothing for mimalloc");
-    settings
+/// The binary as an operator would start it, with none of mimalloc's own variables set, whatever
+/// the tests were run with: what gives memory back is the binary's defaults, not its environment.
+fn vapor_with_allocator_defaults() -> std::process::Command {
+    let mut command = crate::binary::vapor();
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("MIMALLOC_") {
+            command.env_remove(name);
+        }
+    }
+    command
 }
 
 const MIB: u64 = 1 << 20;
 
 /// What resident memory may stay above where it started once everything is freed: what a
 /// server keeps once it has served a burst (its tables, its threads' caches), but far less than
-/// the burst itself, which is [`BLOBS`] megabytes.
-const KEPT: u64 = 32 * MIB;
+/// the burst itself, which is [`BLOBS`] megabytes. More on macOS, where what's kept varied from 10
+/// to 75 MB from one run to the next, with or without a purge delay.
+const KEPT: u64 = if cfg!(target_os = "macos") { 128 } else { 32 } * MIB;
 
 /// How many one-megabyte blobs each round writes.
 const BLOBS: usize = 256;
 
-/// A round of blobs, each one megabyte, under keys `prefix-0` and on, with any options.
-async fn write_blobs(client: &mut crate::support::Client, prefix: &str, options: &[&str]) {
+/// How many the round that evicts writes, through a limit of 64 MB: four times as many, so that
+/// what's written is far more than [`CHURN`] could hide.
+const EVICTED_BLOBS: usize = 4 * BLOBS;
+
+/// What resident memory may stand above the limit while blobs are written through it, each
+/// evicting an older one. A chunk that's freed waits out mimalloc's purge delay (a second) before
+/// it goes back, and the writes don't reuse all of those in the meantime: on Linux, resident
+/// memory stood at 140 to 195 MB, of which 64 the limit, while a gigabyte or two went through it at
+/// 3 GB/s, and no higher however long it went on.
+const CHURN: u64 = 128 * MIB;
+
+/// How long freed memory may take to go back: mimalloc's purge delay (a second) and a tick of the
+/// thread that purges, with room to spare for a debug build on a busy machine.
+const GIVEN_BACK_WITHIN: Duration = Duration::from_secs(5);
+
+/// A round of `count` blobs, each one megabyte, under keys `prefix-0` and on, with any options.
+async fn write_blobs(
+    client: &mut crate::support::Client,
+    count: usize,
+    prefix: &str,
+    options: &[&str],
+) {
     let value = pattern(MIB as usize);
     // Pipelined a few at a time, so a round takes a moment even in a debug build.
-    for batch in (0..BLOBS).collect::<Vec<_>>().chunks(16) {
+    for batch in (0..count).collect::<Vec<_>>().chunks(16) {
         for n in batch {
             client
                 .send(set_command(&format!("{prefix}-{n}"), &value, options))
@@ -665,14 +692,14 @@ async fn write_blobs(client: &mut crate::support::Client, prefix: &str, options:
     }
 }
 
-/// Waits for resident memory to come down to `within` of `start`, and returns where it ended:
-/// there, or wherever it was after a few seconds.
-async fn settled(pid: u32, start: u64, within: u64) -> u64 {
-    let deadline = Instant::now() + Duration::from_secs(5);
+/// Watches resident memory, without a word to the server, until it comes down to `within` of
+/// `start` or [`GIVEN_BACK_WITHIN`] has passed since `freed`. Returns where it ended and how long
+/// after `freed` that was.
+async fn settled(pid: u32, start: u64, within: u64, freed: Instant) -> (u64, Duration) {
     loop {
         let now = resident(pid).unwrap();
-        if now <= start + within || Instant::now() > deadline {
-            return now;
+        if now <= start + within || freed.elapsed() > GIVEN_BACK_WITHIN {
+            return (now, freed.elapsed());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -680,44 +707,42 @@ async fn settled(pid: u32, start: u64, within: u64) -> u64 {
 
 /// Freeing a value has to lower the process's resident memory, not just vapor's count: after a
 /// burst of blobs expires, after they're deleted, flushed, or evicted, the process comes back
-/// down to about where it started. Against the real binary, with the allocator set up as the
-/// image sets it up.
+/// down to about where it started, within a few seconds. Against the real binary, started with
+/// no allocator settings in its environment, and with the server left idle once the blobs are
+/// freed: no command is sent while memory is watched, so nothing but the binary itself can be
+/// what gives it back.
 ///
-/// It needs `/proc`, so it runs on Linux (CI runs it there) and says it's skipped elsewhere. On
-/// macOS, freed memory is given back with `MADV_FREE_REUSABLE`, which the system's resident
-/// count doesn't show until it wants the pages back.
+/// It runs on Linux (CI runs it there) and macOS, and says it's skipped elsewhere.
 #[tokio::test]
 async fn freed_memory_goes_back_to_the_system() {
     let Some(_) = resident(std::process::id()) else {
-        eprintln!("skipped: resident memory is only measured where there's /proc");
+        eprintln!("skipped: a process's memory is only measured on Linux and macOS");
         return;
     };
-    let mut command = crate::binary::vapor();
+    let mut command = vapor_with_allocator_defaults();
     command.args(["--port", "0"]);
-    for (name, value) in image_allocator_settings() {
-        command.env(name, value);
-    }
     let process = crate::binary::Process::start(command);
     let pid = process.child.id();
     let mut client = crate::support::Client::connect(process.addr).await;
 
     // Warm up what a server keeps for as long as it runs: a connection, a few commands, and a
     // value big enough to be read in chunks.
-    write_blobs(&mut client, "warm", &["PX", "1"]).await;
+    write_blobs(&mut client, BLOBS, "warm", &["PX", "1"]).await;
     while client.cmd("DBSIZE").await != ":0\r\n" {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let start = settled(pid, 0, 0).await;
+    let (start, _) = settled(pid, 0, 0, Instant::now()).await;
     let mut report = format!("start {} MiB", start / MIB);
-    let mut check = |what: &str, peak: u64, after: u64| {
+    let mut check = |what: &str, peak: u64, (after, took): (u64, Duration)| {
         report += &format!(
-            "; {what}: peak {} MiB, after {} MiB",
+            "; {what}: peak {} MiB, after {} MiB in {} ms",
             peak / MIB,
-            after / MIB
+            after / MIB,
+            took.as_millis()
         );
         assert!(
             peak > start + 200 * MIB,
-            "{what}: the blobs never took memory? {report}"
+            "{what}: the blobs never took memory, or the warm-up's never went back? {report}"
         );
         assert!(
             after <= start + KEPT,
@@ -725,30 +750,32 @@ async fn freed_memory_goes_back_to_the_system() {
         );
     };
 
-    // Expired: the sweep removes them, on a thread of its own.
-    write_blobs(&mut client, "expiring", &["PX", "500"]).await;
+    // Expired: the sweep removes them, on a thread of its own, half a second after they're
+    // written, while the server hears nothing from anyone.
+    write_blobs(&mut client, BLOBS, "expiring", &["PX", "500"]).await;
     let peak = resident(pid).unwrap();
-    loop {
-        if client.cmd("DBSIZE").await == ":0\r\n" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    check("expired", peak, settled(pid, start, KEPT).await);
+    let freed = Instant::now() + Duration::from_millis(500);
+    // Nothing can go back before the last of them has expired and been swept.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let after = settled(pid, start, KEPT, freed).await;
+    assert_eq!(client.cmd("DBSIZE").await, ":0\r\n");
+    check("expired", peak, after);
 
     // Deleted, one at a time.
-    write_blobs(&mut client, "deleted", &[]).await;
+    write_blobs(&mut client, BLOBS, "deleted", &[]).await;
     let peak = resident(pid).unwrap();
     for n in 0..BLOBS {
         assert_eq!(client.cmd(["DEL", &format!("deleted-{n}")]).await, ":1\r\n");
     }
-    check("deleted", peak, settled(pid, start, KEPT).await);
+    let after = settled(pid, start, KEPT, Instant::now()).await;
+    check("deleted", peak, after);
 
     // Flushed, all at once.
-    write_blobs(&mut client, "flushed", &[]).await;
+    write_blobs(&mut client, BLOBS, "flushed", &[]).await;
     let peak = resident(pid).unwrap();
     assert_eq!(client.cmd("FLUSHALL").await, "+OK\r\n");
-    check("flushed", peak, settled(pid, start, KEPT).await);
+    let after = settled(pid, start, KEPT, Instant::now()).await;
+    check("flushed", peak, after);
 
     // Evicted: under a limit of 64 MB, each blob written evicts an older one, and resident
     // memory stays near the limit rather than growing with what was written.
@@ -756,18 +783,18 @@ async fn freed_memory_goes_back_to_the_system() {
         .cmd("CONFIG SET maxmemory 64mb maxmemory-policy allkeys-lru")
         .await;
     assert_eq!(reply, "+OK\r\n");
-    write_blobs(&mut client, "evicted", &[]).await;
+    write_blobs(&mut client, EVICTED_BLOBS, "evicted", &[]).await;
     let during = resident(pid).unwrap();
     report += &format!("; evicting: {} MiB", during / MIB);
     assert!(
-        during <= start + 64 * MIB + KEPT,
+        during <= start + 64 * MIB + CHURN,
         "evicted blobs weren't given back: {report}"
     );
     let text = client.cmd("INFO stats").await.text();
-    assert!(info_number(&text, "evicted_keys") >= (BLOBS - 64) as u64);
+    assert!(info_number(&text, "evicted_keys") >= (EVICTED_BLOBS - 64) as u64);
     assert_eq!(client.cmd("FLUSHALL").await, "+OK\r\n");
-    let after = settled(pid, start, KEPT).await;
-    report += &format!("; after {} MiB", after / MIB);
+    let (after, took) = settled(pid, start, KEPT, Instant::now()).await;
+    report += &format!("; after {} MiB in {} ms", after / MIB, took.as_millis());
     assert!(after <= start + KEPT, "{report}");
     eprintln!("resident memory: {report}");
 }

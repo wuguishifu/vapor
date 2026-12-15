@@ -37,8 +37,8 @@ vapor is:
 - **Multi-threaded.** Commands from different connections run in parallel on every core. Each
   command is atomic, and so is each transaction.
 - **Quick to give memory back.** Keys are removed in the order of their deadlines, ten times a
-  second by default, not by sampling, and the memory goes back to the system (with
-  `MIMALLOC_PURGE_DELAY=0`, which the image sets).
+  second by default, not by sampling, and the memory they held goes back to the system within
+  about a second, whether the server is busy or idle.
 
 vapor isn't:
 
@@ -85,18 +85,21 @@ With Rust installed (the toolchain is pinned in `rust-toolchain.toml`, which `ru
 
 ```sh
 cargo build --release -p vapor-server
-MIMALLOC_PURGE_DELAY=0 ./target/release/vapor
+./target/release/vapor
 ```
 
 It listens on `127.0.0.1:6379` by default, logs to standard error, and stops cleanly on
-`SIGTERM` or `SIGINT`. `vapor --help` lists the flags.
+`SIGTERM` or `SIGINT`. `vapor --help` lists the flags. The binary needs no environment of its own
+to give freed memory back: it behaves the same inside the image and out.
 
-**Set `MIMALLOC_PURGE_DELAY=0`** wherever you run the binary outside the image (the image sets
-it). vapor uses the mimalloc allocator, which by default gives freed memory back to the system
-only after a delay and only when a later allocation or free gets round to it, so a server that
-goes quiet after a burst keeps its peak memory. With the variable set to 0, memory a removed value
-held goes back as soon as it's freed. The server logs a notice at startup when it isn't set.
-[docs/benchmarks.md](docs/benchmarks.md#what-giving-memory-back-costs) has what it costs.
+vapor uses the mimalloc allocator, which gives freed memory back to the system up to a second
+after it's freed (so that an upload replacing a value can reuse it first), and vapor checks ten
+times a second whether any is due, so it goes back within about 1.1 seconds, even on an idle
+server. mimalloc's own variables still apply if you set them:
+`MIMALLOC_PURGE_DELAY=0` gives memory back the moment it's freed, at the cost of making uploads
+that replace large values two to six times slower, and a delay in milliseconds sets how long it
+waits. [docs/benchmarks.md](docs/benchmarks.md#what-giving-memory-back-costs) has the
+measurements.
 
 ## Connecting
 
@@ -140,8 +143,7 @@ Redis's.
 
 - Memory sizes are read as Redis reads them: `k`, `m` and `g` are powers of 1000, and `kb`,
   `mb` and `gb` powers of 1024, in any case.
-- The Docker image sets `VAPOR_BIND=0.0.0.0`, and `MIMALLOC_PURGE_DELAY=0` (see
-  [From source](#from-source)).
+- The Docker image sets `VAPOR_BIND=0.0.0.0`, and nothing else.
 - A setting that makes no sense (`--hz 0`, a policy vapor doesn't have) stops the server at
   startup with an error.
 - `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `requirepass`,
@@ -299,8 +301,9 @@ Measured against Redis 8.4 on one 14-core Mac, with the load generator on the sa
   `GET`s a second. One command at a time, both are held to the same 190,000 a second by the
   machine. On a single connection with a deep pipeline, Redis is faster.
 - **Large values:** 64 MiB and 1 GiB values go up at 9 to 14 GiB/s and come down at 9 to
-  10 GiB/s, against Redis's 7 to 8.5. 1 MiB uploads are slower than Redis's, by about half
-  because of `MIMALLOC_PURGE_DELAY=0`.
+  10 GiB/s, against Redis's 7 to 8.5. 1 MiB uploads are slower than Redis's: 7.4 against
+  10.9 GiB/s on one connection (3.3 when these were measured, with `MIMALLOC_PURGE_DELAY=0`, which
+  the image set then and nothing sets now).
 - **Other clients during large transfers:** with four 64 MiB transfers running, a `PING` takes
   what it takes an idle server on the same machine (1.1 ms there), against 4.2 ms in Redis. With
   one transfer it takes about 1 ms in both, where an idle server takes 0.04 ms; that's a known

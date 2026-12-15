@@ -22,6 +22,9 @@ clap = { version = "4.6", features = ["derive", "env"] }
 fastrand = "2.5"
 foldhash = "0.2"
 indexmap = "2.14"
+# mimalloc already depends on it, and both get the one copy, which builds the C library that's
+# linked: named here for `mi_collect`, which mimalloc doesn't wrap.
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 mimalloc = "0.1.52"
 parking_lot = "0.12"
 proptest = "1.12"

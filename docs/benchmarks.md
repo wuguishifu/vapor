@@ -28,8 +28,9 @@ On one 14-core machine, with the load generator on the same machine:
   commands in flight; `GET` does. [Where the time goes](#where-the-time-goes) has why, and a fix
   that doubled write throughput in-process.
 - **Large values:** vapor uploads 64 MiB and 1 GiB values at 9 to 14 GiB/s and downloads them at
-  9 to 10 GiB/s, Redis at 7 to 8.5 both ways. But vapor uploads 1 MiB values at a third of Redis's
-  speed, mostly because of `MIMALLOC_PURGE_DELAY=0`, which the image sets.
+  9 to 10 GiB/s, Redis at 7 to 8.5 both ways. But vapor uploaded 1 MiB values at a third of
+  Redis's speed, mostly because of `MIMALLOC_PURGE_DELAY=0`, which the image set then and nothing
+  sets now: without it, at two thirds.
 - **Small commands during large transfers:** with four connections moving 64 MiB values, a
   `PING` takes 1.1 ms at the median in vapor, what an idle server on the same machine takes at that
   moment, and 4.2 ms in Redis. With one transfer, both take about 1 ms where the idle server takes
@@ -38,8 +39,10 @@ On one 14-core machine, with the load generator on the same machine:
 - **Expiring blobs:** both keep up with 200 MiB/s of 4 MiB blobs. vapor holds exactly the blobs
   that haven't expired, and its memory comes back down with them, to 11 MiB from 2 GiB. Redis holds
   about 7% more keys than it should, and ends at 262 MiB.
-- **`MIMALLOC_PURGE_DELAY=0` costs** about half the throughput of uploads that replace values of a
-  megabyte or so, and nothing measurable on small values or downloads.
+- **Giving memory back** no longer costs anything measurable. `MIMALLOC_PURGE_DELAY=0`, which the
+  image used to set, made uploads that replace values two to six times slower; the binary now
+  leaves the delay alone and has a thread of its own tell mimalloc to purge, and memory still goes
+  back within about a second of being freed, idle or busy.
 
 The numbers are noisy: other work was running on the machine throughout.
 
@@ -96,8 +99,8 @@ interface.
 - vapor, built from this commit with `cargo build --release` (thin LTO, one codegen unit, the
   release profile in `Cargo.toml`), with its defaults: a tokio runtime with a worker thread per
   core (14), 16 databases of 256 shards each, mimalloc, no memory limit, and
-  `MIMALLOC_PURGE_DELAY=0` in its environment, as the Docker image sets it. [What giving memory
-  back costs](#what-giving-memory-back-costs) has the same runs without it.
+  `MIMALLOC_PURGE_DELAY=0` in its environment, as the Docker image set it then (nothing sets it
+  now). [What giving memory back costs](#what-giving-memory-back-costs) has runs without it.
 - Redis 8.4.0 from Homebrew, with persistence off (`--save '' --appendonly no`) and two limits
   raised so it would take the 1 GiB values at all: `--proto-max-bulk-len 2gb` (the default
   refuses values over 512 MiB) and `--client-query-buffer-limit 4gb` (the default refuses
@@ -224,27 +227,12 @@ Throughput of all transfers together, median of 3 runs. Each connection sends it
   so, downloads at 9 to 10 GiB/s against 7 to 8. Several uploads at once go faster in vapor and not
   in Redis, because vapor's run on several threads.
 - **1 MiB uploads are much slower in vapor**: 3.3 GiB/s against Redis's 10.9 on one connection.
-  Most of that is `MIMALLOC_| measurement | 0 | unset | 100 |
-|---|---|---|---|
-| SET, 64 conns, 16 in flight (ops/s) | 2,350,198 (-4% / +0%) | 2,230,179 (-0% / +0%) | 2,229,347 (-0% / +0%) |
-| SET, 64 conns, 64 in flight (ops/s) | 2,294,899 (-6% / +0%) | 2,200,346 (-1% / +1%) | 2,205,133 (-0% / +0%) |
-| 1 SET : 3 GET, 64 conns, 16 in flight (ops/s) | 2,970,467 (-0% / +0%) | 2,944,307 (-2% / +0%) | 2,937,299 (-0% / +1%) |
-| 1 SET : 3 GET, 64 conns, 64 in flight (ops/s) | 7,961,792 (-0% / +0%) | 7,732,198 (-0% / +2%) | 7,841,920 (-0% / +0%) |
-| upload 1 MiB x1 | 3.90 GiB/s (-0% / +6%) | 7.40 GiB/s (-1% / +2%) | 7.06 GiB/s (-32% / +3%) |
-| upload 1 MiB x4 | 4.94 GiB/s (-26% / +3%) | 11.44 GiB/s (-0% / +0%) | 11.62 GiB/s (-0% / +1%) |
-| upload 64 MiB x1 | 9.54 GiB/s (-3% / +1%) | 13.36 GiB/s (-2% / +2%) | 13.01 GiB/s (-1% / +6%) |
-| upload 64 MiB x4 | 13.74 GiB/s (-0% / +1%) | 10.73 GiB/s (-0% / +2%) | 10.62 GiB/s (-1% / +5%) |
-| upload 1 GiB x1 | 9.70 GiB/s (-2% / +1%) | 11.68 GiB/s (-12% / +8%) | 9.59 GiB/s (-3% / +10%) |
-| upload 1 GiB x4 | 13.99 GiB/s (-1% / +0%) | 11.64 GiB/s (-3% / +11%) | 12.20 GiB/s (-0% / +10%) |
-| download 1 MiB x1 | 11.07 GiB/s (-0% / +0%) | 11.13 GiB/s (-0% / +1%) | 10.90 GiB/s (-1% / +2%) |
-| download 1 MiB x4 | 10.40 GiB/s (-1% / +1%) | 10.65 GiB/s (-3% / +1%) | 10.87 GiB/s (-0% / +3%) |
-| download 64 MiB x1 | 9.20 GiB/s (-1% / +0%) | 8.97 GiB/s (-0% / +3%) | 9.43 GiB/s (-8% / +4%) |
-| download 64 MiB x4 | 8.97 GiB/s (-1% / +3%) | 8.91 GiB/s (-4% / +6%) | 8.87 GiB/s (-3% / +2%) |
-| download 1 GiB x1 | 8.54 GiB/s (-1% / +4%) | 8.78 GiB/s (-0% / +1%) | 8.37 GiB/s (-3% / +2%) |
-| download 1 GiB x4 | 8.86 GiB/s (-1% / +2%) | 8.77 GiB/s (-5% / +1%) | 8.68 GiB/s (-5% / +7%) |_DELAY=0`: each value replaced gives its megabyte back to the
-  system, and the next one faults it in again. Without the setting vapor uploads them at
-  7.4 GiB/s, still below Redis; a 1 MiB value is exactly the large-argument threshold, so it isn't
-  streamed but read into the connection's buffer and copied into a chunk.
+  Most of that was `MIMALLOC_PURGE_DELAY=0`, which the image set when these were taken: each
+  value replaced gave its megabyte back to the system, and the next one faulted it in again. The
+  binary no longer needs it, and without it vapor uploads them at 7.4 GiB/s, still below Redis
+  (see [What giving memory back costs](#what-giving-memory-back-costs)); a 1 MiB value is exactly
+  the large-argument threshold, so it isn't streamed but read into the connection's buffer and
+  copied into a chunk.
 
 ## Small commands during large transfers
 
@@ -363,25 +351,121 @@ milliseconds: they compare the two servers, but don't measure either.
 
 ## What giving memory back costs
 
-vapor with `MIMALLOC_| measurement | 0 | unset | 100 |
-|---|---|---|---|
-| SET, 64 conns, 16 in flight (ops/s) | 2,350,198 (-4% / +0%) | 2,230,179 (-0% / +0%) | 2,229,347 (-0% / +0%) |
-| SET, 64 conns, 64 in flight (ops/s) | 2,294,899 (-6% / +0%) | 2,200,346 (-1% / +1%) | 2,205,133 (-0% / +0%) |
-| 1 SET : 3 GET, 64 conns, 16 in flight (ops/s) | 2,970,467 (-0% / +0%) | 2,944,307 (-2% / +0%) | 2,937,299 (-0% / +1%) |
-| 1 SET : 3 GET, 64 conns, 64 in flight (ops/s) | 7,961,792 (-0% / +0%) | 7,732,198 (-0% / +2%) | 7,841,920 (-0% / +0%) |
-| upload 1 MiB x1 | 3.90 GiB/s (-0% / +6%) | 7.40 GiB/s (-1% / +2%) | 7.06 GiB/s (-32% / +3%) |
-| upload 1 MiB x4 | 4.94 GiB/s (-26% / +3%) | 11.44 GiB/s (-0% / +0%) | 11.62 GiB/s (-0% / +1%) |
-| upload 64 MiB x1 | 9.54 GiB/s (-3% / +1%) | 13.36 GiB/s (-2% / +2%) | 13.01 GiB/s (-1% / +6%) |
-| upload 64 MiB x4 | 13.74 GiB/s (-0% / +1%) | 10.73 GiB/s (-0% / +2%) | 10.62 GiB/s (-1% / +5%) |
-| upload 1 GiB x1 | 9.70 GiB/s (-2% / +1%) | 11.68 GiB/s (-12% / +8%) | 9.59 GiB/s (-3% / +10%) |
-| upload 1 GiB x4 | 13.99 GiB/s (-1% / +0%) | 11.64 GiB/s (-3% / +11%) | 12.20 GiB/s (-0% / +10%) |
-| download 1 MiB x1 | 11.07 GiB/s (-0% / +0%) | 11.13 GiB/s (-0% / +1%) | 10.90 GiB/s (-1% / +2%) |
-| download 1 MiB x4 | 10.40 GiB/s (-1% / +1%) | 10.65 GiB/s (-3% / +1%) | 10.87 GiB/s (-0% / +3%) |
-| download 64 MiB x1 | 9.20 GiB/s (-1% / +0%) | 8.97 GiB/s (-0% / +3%) | 9.43 GiB/s (-8% / +4%) |
-| download 64 MiB x4 | 8.97 GiB/s (-1% / +3%) | 8.91 GiB/s (-4% / +6%) | 8.87 GiB/s (-3% / +2%) |
-| download 1 GiB x1 | 8.54 GiB/s (-1% / +4%) | 8.78 GiB/s (-0% / +1%) | 8.37 GiB/s (-3% / +2%) |
-| download 1 GiB x4 | 8.86 GiB/s (-1% / +2%) | 8.77 GiB/s (-5% / +1%) | 8.68 GiB/s (-5% / +7%) |_DELAY` at 0 (as the image runs it), unset (mimalloc's default delay) and
-100 ms, a fresh server for each, median of 3 runs and the spread.
+mimalloc gives a freed chunk back to the system once it has been free for its purge delay (a
+second by default), but only when some thread's allocation, free or `mi_collect` gets round to
+checking, so on its own it never gives anything back to an idle server. Before this, the image
+set `MIMALLOC_PURGE_DELAY=0`, which gives each chunk back the moment it's freed. Now the binary
+leaves the delay alone and calls `mi_collect(false)` from a thread of its own every 100 ms (see
+"Giving memory back" in [design.md](design.md#memory-limit)). These are the ways that were tried:
+
+- **delay 0**: `MIMALLOC_PURGE_DELAY=0`, what the image used to set.
+- **defaults**: mimalloc's defaults and nothing else, what a binary run outside the image used to
+  get. **delay 100**: the same with `MIMALLOC_PURGE_DELAY=100`.
+- **thread**: the defaults, and `mi_collect(false)` every 100 ms from a thread of the binary's
+  own, which purges each arena once its delay has passed. What the binary does now.
+- **thread, 100 ms**: the same, with the delay set to 100 ms from inside the process.
+- **forced**: `mi_collect(true)` every 100 ms instead, which purges everything free, whatever its
+  delay.
+- **nudge**: no `unsafe`: the thread allocates and frees a megabyte every 100 ms, which makes
+  mimalloc look at its arenas as a side effect.
+
+**Memory.** 256 blobs of a megabyte were written, then expired (`PX 500`), deleted one by one, or
+flushed, and the server left alone, with nothing sent to it; "busy" is a flush while another
+connection sends a small `SET` every millisecond. Release builds, the server's memory read every
+50 ms: on Linux in a container (`rust:1.96.0-slim`, Docker 29.1, linuxkit 7.0, 14 CPUs), its
+resident memory; on macOS, natively, its footprint. Two or three runs of each.
+
+| approach | Linux: back after | Linux: resident then | macOS: back after | macOS: footprint then |
+|---|---|---|---|---|
+| defaults | never: 351–355 MiB 5 s later; busy, 1.5 s | | never: 322–354 MiB; busy, 1.2 s | |
+| delay 100 | never: 314–369 MiB; busy, 1 s | | not measured | |
+| delay 0 | 0.03–0.10 s | 23–28 MiB | 0.01–0.10 s | 21–63 MiB |
+| **thread** | 0.5–1.05 s | 20–42 MiB | 0.4–1.05 s | 18–62 MiB |
+| thread, 100 ms | 0.10–0.18 s | 38–48 MiB | 0.07–0.15 s | 18–88 MiB |
+| forced | 0.02–0.10 s | 25–37 MiB | 0.01–0.24 s | 8–37 MiB |
+| nudge | 0.2–1.0 s | 27–48 MiB | 0.4–0.9 s | 14–51 MiB |
+
+The servers started at 20 to 35 MiB on Linux and 9 to 30 MiB on macOS. What stays above that
+varies from run to run by tens of MiB on macOS, with every approach, delay 0 included; it's
+probably pages that tokio's worker threads keep for their own small allocations, which only those
+threads can collect. A thread that calls `mi_collect` without `mi_thread_init` first gave nothing
+back on macOS: mimalloc ignores the call on a thread that has never allocated.
+
+While a gigabyte or two of blobs went through a 64 MB limit at about 3 GB/s on Linux, evicting as
+they went, resident memory stood at 140 to 195 MB with any delay but 0 (thread, 100 ms and forced
+alike), and no higher however long it went on: some of what eviction frees isn't reused by the
+next writes before it's purged. With delay 0 it stood at 95 to 100 MB, but the same writes took
+3.5 times as long (2.2 to 2.3 s against 0.6 to 0.7 s for 2 GiB).
+
+**Throughput on Linux**, in the same container, with the load generator beside the server:
+`vapor-bench large --sizes 1mb,64mb` and `small --ops set,mixed --conns 64`, GiB/s or operations
+a second, the median of 9 runs (6 for "thread, 100 ms") over three rounds that ran the six in
+different orders, and how far the slowest and fastest were from it. Other work was running on the
+machine (load averages of 5 to 18 on 14 cores), so the spreads are wide.
+
+| measurement | delay 0 | defaults | **thread** | thread, 100 ms | forced | nudge |
+|---|---|---|---|---|---|---|
+| upload 1 MiB x1 | 1.08 (-10% / +24%) | 6.08 (-35% / +0%) | 5.73 (-28% / +7%) | 4.63 (-7% / +29%) | 4.55 (-42% / +33%) | 4.91 (-16% / +11%) |
+| download 1 MiB x1 | 6.56 (-29% / +70%) | 11.28 (-40% / +1%) | 10.78 (-37% / +12%) | 10.23 (-16% / +11%) | 10.17 (-27% / +11%) | 9.22 (-20% / +40%) |
+| upload 1 MiB x4 | 3.12 (-12% / +32%) | 14.54 (-44% / +2%) | 12.04 (-11% / +16%) | 12.53 (-16% / +16%) | 13.17 (-28% / +8%) | 12.95 (-30% / +9%) |
+| download 1 MiB x4 | 24.15 (-43% / +6%) | 25.39 (-45% / +2%) | 20.85 (-20% / +15%) | 21.73 (-13% / +17%) | 23.23 (-29% / +10%) | 22.18 (-5% / +15%) |
+| upload 64 MiB x1 | 2.64 (-10% / +16%) | 9.20 (-46% / +2%) | 8.36 (-5% / +10%) | 8.12 (-12% / +11%) | 8.40 (-20% / +7%) | 8.42 (-5% / +9%) |
+| download 64 MiB x1 | 6.77 (-16% / +40%) | 9.71 (-42% / +3%) | 6.96 (-27% / +18%) | 7.94 (-27% / +19%) | 7.23 (-23% / +34%) | 7.55 (-23% / +14%) |
+| upload 64 MiB x4 | 8.53 (-21% / +6%) | 24.29 (-18% / +3%) | 23.94 (-6% / +4%) | 18.05 (-40% / +33%) | 22.99 (-9% / +3%) | 23.70 (-4% / +4%) |
+| download 64 MiB x4 | 22.43 (-10% / +13%) | 22.74 (-16% / +3%) | 21.63 (-8% / +7%) | 19.30 (-34% / +23%) | 23.23 (-14% / +6%) | 21.70 (-6% / +7%) |
+| SET c64 p16 | 2,121,146 (-5% / +2%) | 2,179,802 (-4% / +1%) | 2,346,726 (-7% / +4%) | 2,291,516 (-19% / +9%) | 2,385,523 (-9% / +5%) | 2,402,387 (-5% / +3%) |
+| SET c64 p64 | 2,072,141 (-1% / +3%) | 2,070,093 (-38% / +2%) | 2,377,152 (-2% / +0%) | 2,197,939 (-21% / +11%) | 2,307,328 (-29% / +5%) | 2,376,422 (-14% / +1%) |
+| 1 SET : 3 GET c64 p16 | 3,966,666 (-23% / +17%) | 4,239,718 (-28% / +5%) | 4,222,170 (-20% / +9%) | 4,020,252 (-43% / +19%) | 4,475,878 (-8% / +6%) | 4,249,898 (-43% / +13%) |
+| 1 SET : 3 GET c64 p64 | 7,638,861 (-33% / +3%) | 6,542,464 (-20% / +20%) | 7,262,323 (-16% / +21%) | 6,985,164 (-8% / +24%) | 8,337,792 (-11% / +3%) | 7,516,083 (-65% / +18%) |
+
+Then the two that matter, alone, with a fresh server for each alternately, eight of each (24
+runs each): 1 MiB uploads on one connection at 6.12 GiB/s with the defaults and 6.12 with the
+thread; 64 MiB uploads at 8.86 and 8.91.
+
+**Throughput on macOS**, natively, the same commands, median of 6 runs over two rounds in
+opposite orders:
+
+| measurement | delay 0 | defaults | **thread** | thread, 100 ms | forced | nudge |
+|---|---|---|---|---|---|---|
+| upload 1 MiB x1 | 2.82 (-31% / +11%) | 7.02 (-37% / +8%) | 7.08 (-37% / +6%) | 7.43 (-8% / +1%) | 7.42 (-1% / +1%) | 7.53 (-1% / +1%) |
+| download 1 MiB x1 | 10.23 (-54% / +7%) | 9.98 (-38% / +8%) | 10.76 (-48% / +4%) | 11.30 (-13% / +0%) | 11.28 (-1% / +0%) | 11.30 (-1% / +0%) |
+| upload 1 MiB x4 | 4.49 (-22% / +20%) | 10.75 (-26% / +7%) | 10.34 (-21% / +11%) | 11.54 (-8% / +1%) | 11.57 (-2% / +1%) | 11.62 (-2% / +1%) |
+| download 1 MiB x4 | 9.96 (-13% / +11%) | 9.75 (-13% / +8%) | 9.32 (-11% / +14%) | 10.54 (-1% / +3%) | 10.44 (-1% / +2%) | 10.69 (-3% / +0%) |
+| upload 64 MiB x1 | 9.25 (-14% / +5%) | 10.63 (-19% / +21%) | 12.86 (-25% / +4%) | 14.65 (-3% / +2%) | 14.59 (-4% / +1%) | 14.60 (-5% / +2%) |
+| download 64 MiB x1 | 8.68 (-16% / +12%) | 7.96 (-16% / +9%) | 9.11 (-21% / +2%) | 10.57 (-1% / +3%) | 10.50 (-2% / +3%) | 10.65 (-1% / +1%) |
+| upload 64 MiB x4 | 13.93 (-1% / +9%) | 10.34 (-9% / +6%) | 10.05 (-14% / +13%) | 11.66 (-2% / +3%) | 11.37 (-1% / +7%) | 11.09 (-5% / +3%) |
+| download 64 MiB x4 | 9.26 (-4% / +4%) | 8.66 (-6% / +6%) | 8.56 (-11% / +12%) | 9.50 (-2% / +1%) | 9.57 (-2% / +3%) | 9.45 (-1% / +1%) |
+| SET c64 p16 | 2,157,644 (-6% / +3%) | 2,190,266 (-4% / +3%) | 2,383,084 (-9% / +1%) | 2,387,144 (-1% / +1%) | 2,401,762 (-1% / +0%) | 2,396,148 (-0% / +0%) |
+| SET c64 p64 | 2,193,421 (-7% / +1%) | 2,215,604 (-4% / +3%) | 2,425,766 (-1% / +2%) | 2,395,507 (-0% / +0%) | 2,401,651 (-1% / +3%) | 2,399,392 (-0% / +0%) |
+| 1 SET : 3 GET c64 p16 | 2,674,541 (-10% / +10%) | 2,589,050 (-7% / +14%) | 2,814,533 (-14% / +5%) | 2,953,286 (-0% / +0%) | 2,818,020 (-12% / +5%) | 2,950,882 (-0% / +0%) |
+| 1 SET : 3 GET c64 p64 | 6,845,824 (-36% / +13%) | 6,826,931 (-25% / +15%) | 8,318,106 (-13% / +5%) | 8,696,212 (-1% / +0%) | 8,346,874 (-18% / +4%) | 8,680,557 (-2% / +0%) |
+
+The machine was busier during the second round, which shows in the spreads of the three that ran
+last in it (defaults, thread, delay 0); the 1 MiB uploads of the three that ran first, 7.4 to
+7.5 GiB/s, are the same as the earlier measurement's 7.4 without the setting.
+
+- **Delay 0 costs uploads that replace values a factor of three to six on Linux** (1.1 against
+  6.1 GiB/s for 1 MiB on one connection, 2.6 against 9.2 for 64 MiB) and of two and a half on
+  macOS for 1 MiB (2.8 against 7.0 to 7.5). Every replaced chunk is given back and faulted in
+  again. Four 64 MiB uploads at once on macOS were the exception again, faster with it (13.9
+  against 10 to 11.7), as in the earlier measurement.
+- **The thread costs nothing measurable.** It purges only what mimalloc would purge on a busy
+  server anyway, just on time when the server is idle. A call with nothing due takes about 5 µs;
+  one that purges 256 MiB took 2 to 9 ms, on that thread alone.
+- **Forced and 100 ms give memory back ten times sooner.** Their medians for 1 MiB uploads on one
+  connection were lower on Linux (4.6 against 5.7 to 6.1 GiB/s), inside the noise, and not on
+  macOS. Neither was chosen: the
+  forced collection overrides an operator's `MIMALLOC_PURGE_DELAY`, and setting the delay from
+  inside the process takes a second `unsafe` call and an option's bare index, since
+  `libmimalloc-sys` 0.1.49 has no constant for it. A second is soon enough for blobs that live
+  minutes.
+- **The nudge** worked about as well as the thread, but by way of mimalloc's internals.
+- **Downloads and small values don't notice** any of them. The variants with a thread ran up to
+  10% more small `SET`s a second than the two without, on both systems; the two without always ran
+  next to each other, so that may be when they ran rather than what they were.
+
+An earlier measurement, on macOS, before any of this (`MIMALLOC_PURGE_DELAY` at 0, unset, and
+100, median of 3 runs and the spread), with the 1 GiB sizes this one left out:
 
 | measurement | 0 | unset | 100 |
 |---|---|---|---|
@@ -401,23 +485,6 @@ vapor with `MIMALLOC_| measurement | 0 | unset | 100 |
 | download 64 MiB x4 | 8.97 GiB/s (-1% / +3%) | 8.91 GiB/s (-4% / +6%) | 8.87 GiB/s (-3% / +2%) |
 | download 1 GiB x1 | 8.54 GiB/s (-1% / +4%) | 8.78 GiB/s (-0% / +1%) | 8.37 GiB/s (-3% / +2%) |
 | download 1 GiB x4 | 8.86 GiB/s (-1% / +2%) | 8.77 GiB/s (-5% / +1%) | 8.68 GiB/s (-5% / +7%) |
-
-- **Small values don't notice.** The differences are within the runs' spread.
-- **Uploads that replace values do.** With 0, every replaced value's chunks go back to the system
-  as they're freed, and the next upload faults fresh pages in: 1 MiB uploads run at about half the
-  speed (3.9 against 7.4 GiB/s on one connection, 4.9 against 11.4 on four), and one 64 MiB upload
-  at a time at 9.5 against 13.4 GiB/s. Four large uploads at once went faster with 0, perhaps
-  because less memory stays held; that wasn't looked into.
-- **Downloads don't notice**: they free nothing.
-- **100 ms performs like the default.** Whether it gives memory back on a server that goes idle,
-  which is why the image sets 0, wasn't measured here. The memory-limit change found that the
-  default doesn't, because a delayed purge only happens when a later allocation or free gets round
-  to it, and 100 ms would be no different in that.
-
-So the setting costs about half the throughput of uploads that replace values of a megabyte or so,
-and nothing measured elsewhere. A follow-up could keep most of both: leave the delay at its
-default and have the server ask mimalloc to purge (`mi_collect`) after an expiry sweep or a large
-free, or on the timer while it's idle. That takes one `unsafe` call through `libmimalloc-sys`.
 
 ## Where the time goes
 
@@ -518,9 +585,11 @@ back to 0 when the last blob expired, but the process held its peak (2 GiB) for 
 watched. Redis's memory came down to 273 MiB. On macOS `ps` couldn't tell, because pages mimalloc
 hands back with `MADV_FREE_REUSABLE` still count as resident there, but the process's footprint
 (`footprint`) showed 826 MB dirty after every blob had gone; with `MIMALLOC_PURGE_DELAY=0` it was
-7.7 MB. The memory-limit change found the same on Linux and now sets `MIMALLOC_PURGE_DELAY=0` in
-the image. The blob runs above were made with it set, and the blob scenario reads the footprint on
-macOS. What setting it costs is [below](#what-giving-memory-back-costs).
+7.7 MB. The memory-limit change found the same on Linux and set `MIMALLOC_PURGE_DELAY=0` in the
+image. The blob runs above were made with it set, and the blob scenario reads the footprint on
+macOS. Setting it cost uploads that replace values half their speed or more, so the binary now
+leaves it alone and calls `mi_collect` on a timer of its own instead: see
+[What giving memory back costs](#what-giving-memory-back-costs).
 
 ### 4. The rest is the machine
 
@@ -545,12 +614,14 @@ one goes first alternates), and stops them. An idle `redis-server` is the contro
 runs. It writes each report as Markdown, the raw `redis-benchmark` output as CSV, and the machine,
 versions and load to `environment.txt`. `VAPOR_BENCH_SCENARIOS=small` runs one scenario,
 `VAPOR_BENCH_SERVERS=vapor` one server, and `VAPOR_BENCH_PURGE_DELAY` sets vapor's
-`MIMALLOC_PURGE_DELAY` (`0` by default, as in the image, or `unset`). Any further arguments go to
+`MIMALLOC_PURGE_DELAY` (`unset` by default, the binary as it runs anywhere). Any further arguments go to
 `vapor-bench suite` (`--repeat 5`, `--sizes 1mb,64mb` where memory is short). The whole suite
 takes about an hour and a half, most of it the small-value runs, and needs about 12 GiB of free
-memory for the 1 GiB values. The purge-delay comparison above is
-`VAPOR_BENCH_SERVERS=vapor VAPOR_BENCH_SCENARIOS="small large" VAPOR_BENCH_PURGE_DELAY=unset`
-(and `100`); its small-value rows are the `SET` and mixed rows at 64 connections.
+memory for the 1 GiB values. The earlier purge-delay comparison above is
+`VAPOR_BENCH_SERVERS=vapor VAPOR_BENCH_SCENARIOS="small large" VAPOR_BENCH_PURGE_DELAY=0`
+(and `unset`, and `100`), run before the binary had its purge thread; its small-value rows are the
+`SET` and mixed rows at 64 connections. The later one ran `vapor-bench` itself against builds made
+for the experiment, which aren't in the repository.
 
 In Docker, with the servers and the load generator in containers on one Docker network:
 
