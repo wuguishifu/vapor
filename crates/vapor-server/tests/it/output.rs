@@ -27,11 +27,35 @@ use crate::support::{Client, Config, TestServer, Tuning, differential, eventuall
 /// stops reading from a client that isn't reading shows as this running out.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// A connection with socket buffers of a fixed, modest size, so that what the server sends
-/// and the client hasn't read has little room to wait anywhere but in the server.
+/// A connection with a send buffer of a fixed, modest size, so that a pipeline the server isn't
+/// reading has little room to wait in.
+///
+/// The receive buffer is left to the system, which gives it little enough while the client
+/// isn't reading. Fixing its size as well stops Linux growing it, and then a server that sends
+/// a few bytes at a time, as one with the tiny sizes does, uses the buffer up in the overhead
+/// of small segments while there's still room in the window the client offered. On Linux 7.0
+/// the client's kernel then drops what the server sends as beyond its window (it counts them
+/// as `BeyondWindow`), the word that the server's own window is open along with it, and never
+/// sends the rest of the pipeline: 440 KB unsent, to a server that had read all it was sent
+/// and was waiting for more. That's between the two kernels, whatever the server is: a
+/// program that only reads what it's sent and writes five bytes at a time is left the same.
 async fn connect(addr: SocketAddr) -> TcpStream {
+    connect_with(addr, None).await
+}
+
+/// A connection like [`connect`]'s whose receive buffer is `receive` bytes and stays that
+/// long, so that the server can send only as fast as the client reads. Left to the system,
+/// the buffer grows as soon as the client starts to read, and takes megabytes at once. Only
+/// for a server with the sizes it really runs with: see [`connect`].
+async fn connect_reading_through(addr: SocketAddr, receive: u32) -> TcpStream {
+    connect_with(addr, Some(receive)).await
+}
+
+async fn connect_with(addr: SocketAddr, receive: Option<u32>) -> TcpStream {
     let socket = TcpSocket::new_v4().unwrap();
-    socket.set_recv_buffer_size(256 * 1024).unwrap();
+    if let Some(receive) = receive {
+        socket.set_recv_buffer_size(receive).unwrap();
+    }
     socket.set_send_buffer_size(256 * 1024).unwrap();
     let stream = socket.connect(addr).await.unwrap();
     stream.set_nodelay(true).unwrap();
@@ -402,9 +426,6 @@ async fn pipelines_written_whole_get_redis_s_replies() {
 #[tokio::test]
 async fn quit_and_protocol_errors_behind_unread_replies() {
     let server = TestServer::default().await;
-    // 12 MB of replies nobody has read when the command that ends the connection arrives.
-    // The server still sends them all, and its last word, before it closes.
-    let before = kilobytes(12_000);
     for (ending, last_word) in [
         (&b"*1\r\n$4\r\nQUIT\r\n"[..], &b"+OK\r\n"[..]),
         (
@@ -412,10 +433,19 @@ async fn quit_and_protocol_errors_behind_unread_replies() {
             b"-ERR Protocol error: invalid bulk length\r\n",
         ),
     ] {
+        // 12 MB of replies nobody has read when the command that ends the connection arrives.
+        // The server still sends them all, and its last word, before it closes.
+        //
         // What follows the ending is never run, however much of it there is: the client is
         // still writing it, so the server has to take it off the client's hands, or the
         // client would never get to reading.
-        for after in [0, 12_000] {
+        //
+        // With a few replies before the ending the server has sent its last word, as far as
+        // it can tell, while the client still has megabytes to write. It goes on taking them
+        // then too: to close with any of them unread would reset the connection, and the
+        // replies would be lost on their way.
+        for (before, after) in [(12_000, 0), (12_000, 12_000), (20, 12_000)] {
+            let before = kilobytes(before);
             let input = [&before.input[..], ending, &kilobytes(after).input].concat();
             let mut stream = connect(server.addr).await;
             write_whole(&mut stream, &input).await;
@@ -1022,11 +1052,12 @@ async fn a_client_that_is_taking_its_replies_is_not_idle() {
     })
     .await;
     let pipeline = kilobytes(12_000);
-    let mut stream = connect(server.addr).await;
+    let mut stream = connect_reading_through(server.addr, 256 * 1024).await;
     write_whole(&mut stream, &pipeline.input).await;
 
     // It sends nothing more, and takes two and a half seconds over its replies, half a
-    // megabyte every tenth of one. Something is sent to it all the while, so it isn't idle.
+    // megabyte every tenth of one. Its receive buffer holds less than that, so something is
+    // sent to it all the while, and it isn't idle.
     let start = Instant::now();
     let mut replies = vec![0; pipeline.expected.len()];
     for piece in replies.chunks_mut(512 * 1024) {

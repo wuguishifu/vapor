@@ -43,9 +43,10 @@ const REFUSED_ARG_SHOWN: usize = 128;
 /// chunks of values.
 const MAX_WRITE_SLICES: usize = 16;
 
-/// How much a connection that's being closed reads and throws away while its last replies wait
-/// for the socket. Redis in the same state reads as much as its `client-query-buffer-limit`
-/// allows, which is this by default, and then gives up on the client.
+/// How much a connection that's being closed reads and throws away, while its last replies wait
+/// for the socket and after they've gone to it. Redis reads as much as its
+/// `client-query-buffer-limit` allows from a client whose last reply is waiting, which is this
+/// by default, and then gives up on the client.
 const DISCARDED_WHILE_CLOSING: u64 = 1024 * 1024 * 1024;
 
 pub(crate) struct Connection {
@@ -62,6 +63,9 @@ pub(crate) struct Connection {
     out: Outbound,
     /// How much the connection has done since it last waited, or let the others go first.
     pace: Pace,
+    /// How much of what the client sent has been thrown away unread, which is what happens to
+    /// it once the connection takes no more commands.
+    discarded: u64,
     /// The arguments read so far of the command that's arriving, out of `expected`.
     args: Vec<Arg>,
     expected: usize,
@@ -129,6 +133,7 @@ impl Connection {
                 over_soft_since: None,
             },
             pace: Pace::new(tuning),
+            discarded: 0,
             args: Vec::new(),
             expected: 0,
             refusal: None,
@@ -235,9 +240,15 @@ impl Connection {
     /// Closing a socket that still has input waiting resets the connection, and a reset can
     /// overtake the reply. So the server says it's done sending, and then reads and throws away
     /// what the client sends until the client closes too, for a moment at most.
+    ///
+    /// It throws away as much here as it would have with the reply still waiting, less what it
+    /// already has. The reply may be the last of a few, all of them in the socket's buffer
+    /// the moment they were queued, with megabytes of pipeline behind the command that ended
+    /// the connection and the client still writing them. Giving up on that client after less
+    /// would lose it the replies for the sake of where the socket's buffer happened to end.
     async fn linger(&mut self) {
         const PATIENCE: Duration = Duration::from_secs(1);
-        const DISCARDED_AT_MOST: usize = 1024 * 1024;
+        let room = self.server.config.tuning.read_buffer;
         if self.server.is_stopping()
             || tokio::io::AsyncWriteExt::shutdown(&mut self.stream)
                 .await
@@ -247,9 +258,10 @@ impl Connection {
         }
         let patience = tokio::time::sleep(PATIENCE);
         tokio::pin!(patience);
-        let mut discarded = 0;
-        while discarded < DISCARDED_AT_MOST {
+        while self.discarded <= DISCARDED_WHILE_CLOSING {
+            self.pace.give_way().await;
             self.read_buf.clear();
+            self.read_buf.reserve(room);
             tokio::select! {
                 () = &mut patience => break,
                 () = self.entry.wake.notified() => {
@@ -259,7 +271,10 @@ impl Connection {
                 }
                 read = self.stream.read_buf(&mut self.read_buf) => match read {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => discarded += n,
+                    Ok(n) => {
+                        self.pace.moved(n);
+                        self.discarded += n as u64;
+                    }
                 },
             }
         }
@@ -544,6 +559,7 @@ impl Connection {
             read_buf,
             out,
             pace,
+            discarded,
             server,
             entry,
             ..
@@ -553,7 +569,6 @@ impl Connection {
         let stream: &TcpStream = writer.as_ref();
         // Whether the client may still be sending.
         let mut sending = true;
-        let mut discarded: u64 = 0;
         loop {
             pace.give_way().await;
             let written = out.write(stream, server, entry)?;
@@ -579,8 +594,8 @@ impl Connection {
                         entry.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                         entry.touch(server.uptime_ms());
                         pace.moved(n);
-                        discarded += n as u64;
-                        if discarded > DISCARDED_WHILE_CLOSING {
+                        *discarded += n as u64;
+                        if *discarded > DISCARDED_WHILE_CLOSING {
                             return Err(End::Gone);
                         }
                     }

@@ -664,9 +664,11 @@ protocol) it runs nothing more, and first sends what's queued, the last reply in
 client sends meanwhile is read and thrown away, up to 1 GiB (Redis's
 `client-query-buffer-limit`, which is what Redis reads from a client in that state): a client in
 the middle of writing a pipeline won't read until it has written it. Then the server stops
-sending, and reads and throws away what the client still sends, for a second at most, before
-closing. Closing a socket with input still waiting resets the connection, and a reset can
-overtake the last reply.
+sending, and goes on reading and throwing away what the client still sends, for a second at most
+and within the same gigabyte, before closing. Closing a socket with input still waiting resets
+the connection, and a reset can overtake the last reply. That matters most when the replies are
+few: they're all in the socket's buffer as soon as they're queued, and the megabytes of pipeline
+behind the command that ended the connection are still on their way.
 
 A client that finishes sending (it closes its half of the connection) is sent the replies that
 are still queued for it before the server closes its own half.
