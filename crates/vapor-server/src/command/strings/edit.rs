@@ -53,6 +53,8 @@ pub(super) fn append(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
 /// spliced in under the guard. The value can change length between the two, so the length is
 /// looked at again under the guard: if the zeros made beforehand no longer fit the gap, to
 /// within what may be written under a guard, they're made again for the new length.
+///
+/// A gap longer than `setrange-max-gap` is refused before any of it is allocated.
 pub(super) fn setrange(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
     let offset = match args[2].int() {
         Ok(offset) if offset < 0 => return Reply::error("ERR offset is out of range"),
@@ -62,6 +64,7 @@ pub(super) fn setrange(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
     let key = args[1].bytes();
     let data = &args[3];
     let limit = ctx.server.settings.proto_max_bulk_len();
+    let max_gap = ctx.server.settings.setrange_max_gap();
     let small = ctx.server.config.tuning.large_arg_threshold as u64;
     let store = ctx.store();
     // Zeros made beforehand, for a gap of their length.
@@ -84,6 +87,9 @@ pub(super) fn setrange(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
         }
 
         let gap = offset.saturating_sub(len.unwrap_or(0));
+        if let Err(error) = check_gap(max_gap, gap) {
+            return error;
+        }
         let made = zeros.as_ref().map_or(0, Blob::len);
         let fits = made <= gap && gap - made <= small;
         if !fits && gap > small {
@@ -139,6 +145,21 @@ pub(super) fn setrange(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
         }
         return Reply::Integer(new_len as i64);
     }
+}
+
+/// Whether `SETRANGE` may add `gap` zeros under `setrange-max-gap`, which is 0 for no limit.
+///
+/// A handful of bytes from a client can ask for a gap of any length, and with no `maxmemory`
+/// and no `proto-max-bulk-len`, which is how vapor starts, nothing else would refuse it. Redis
+/// as it comes refuses such an offset for the length of the string it would make, so the error
+/// is that one, but for the name of the setting to change.
+fn check_gap(limit: u64, gap: u64) -> Result<(), Reply> {
+    if limit == 0 || gap <= limit {
+        return Ok(());
+    }
+    Err(Reply::error(
+        "ERR string exceeds maximum allowed size (setrange-max-gap)",
+    ))
 }
 
 /// Writes an argument into a value at `offset`, which is at most a small gap past its end.

@@ -49,6 +49,7 @@ fn help_lists_every_setting_and_its_variable() {
         "tcp-keepalive",
         "maxclients",
         "proto-max-bulk-len",
+        "setrange-max-gap",
         "loglevel",
     ] {
         assert!(help.contains(&format!("--{flag}")), "--{flag} in:\n{help}");
@@ -68,6 +69,7 @@ fn a_setting_that_makes_no_sense_is_refused_at_startup() {
         ["--hz", "0"],
         ["--loglevel", "chatty"],
         ["--proto-max-bulk-len", "5"],
+        ["--setrange-max-gap", "wide"],
         ["--nosuch", "1"],
     ] {
         let output = run(&args);
@@ -204,6 +206,7 @@ async fn settings_are_read_from_the_environment_and_flags_win() {
         .env("VAPOR_TCP_KEEPALIVE", "30")
         .env("VAPOR_MAXCLIENTS", "77")
         .env("VAPOR_PROTO_MAX_BULK_LEN", "1gb")
+        .env("VAPOR_SETRANGE_MAX_GAP", "2gb")
         .env("VAPOR_LOGLEVEL", "verbose")
         .args(["--maxmemory", "32mb", "--timeout", "200"]);
     let process = Process::start(command);
@@ -222,6 +225,7 @@ async fn settings_are_read_from_the_environment_and_flags_win() {
         ("tcp-keepalive", "30"),
         ("maxclients", "77"),
         ("proto-max-bulk-len", "1073741824"),
+        ("setrange-max-gap", "2147483648"),
         ("loglevel", "verbose"),
     ] {
         let reply = client.cmd(["CONFIG", "GET", setting]).await;

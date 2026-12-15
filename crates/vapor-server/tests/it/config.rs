@@ -17,8 +17,15 @@ fn settings(reply: &Reply) -> BTreeMap<String, String> {
 }
 
 /// The settings vapor has under the same name as Redis but with another value by design: where
-/// it listens, the longest argument (no limit, where Redis has 512 MB), and what's saved.
-const DIFFERENT: &[&str] = &["bind", "port", "proto-max-bulk-len", "save"];
+/// it listens, the longest argument (no limit, where Redis has 512 MB), and what's saved. And
+/// the one setting that's vapor's own, which Redis doesn't have at all.
+const DIFFERENT: &[&str] = &[
+    "bind",
+    "port",
+    "proto-max-bulk-len",
+    "save",
+    "setrange-max-gap",
+];
 
 #[tokio::test]
 async fn config_get() {
@@ -76,6 +83,7 @@ async fn config_get_by_pattern() {
         "tcp-keepalive",
         "maxclients",
         "proto-max-bulk-len",
+        "setrange-max-gap",
         "client-output-buffer-limit",
         "loglevel",
         "save",
@@ -145,6 +153,7 @@ async fn config_get_reports_how_vapor_was_started() {
         tcp_keepalive: 60,
         maxclients: 100,
         proto_max_bulk_len: 64 * 1024 * 1024,
+        setrange_max_gap: 16 * 1024 * 1024,
         client_output_buffer_limit: OutputBufferLimits {
             normal: OutputBufferLimit {
                 hard: 64 * 1024 * 1024,
@@ -173,6 +182,7 @@ async fn config_get_reports_how_vapor_was_started() {
         ("tcp-keepalive", "60".to_owned()),
         ("maxclients", "100".to_owned()),
         ("proto-max-bulk-len", "67108864".to_owned()),
+        ("setrange-max-gap", "16777216".to_owned()),
         (
             "client-output-buffer-limit",
             "normal 67108864 16777216 30 slave 268435456 67108864 60 pubsub 33554432 8388608 60"
@@ -396,6 +406,44 @@ async fn config_set_proto_max_bulk_len() {
         d.server.memory.used() == 99_999_999_999
     })
     .await;
+}
+
+/// vapor's own setting, read as `maxmemory` is. What it does is tested with `SETRANGE`.
+#[tokio::test]
+async fn config_set_setrange_max_gap() {
+    let server = TestServer::default().await;
+    let mut client = server.connect().await;
+    let mut current = "536870912";
+    let get = ["CONFIG", "GET", "setrange-max-gap"];
+    let read = |reply: &Reply| settings(reply)["setrange-max-gap"].clone();
+    assert_eq!(read(&client.cmd(get).await), current);
+    for (value, expected) in [
+        ("1gb", "1073741824"),
+        ("1", "1"),
+        ("0", "0"),
+        // Redis's quirk: no digits are 0.
+        ("", "0"),
+        ("2m", "2000000"),
+    ] {
+        let reply = client
+            .cmd(["CONFIG", "SET", "setrange-max-gap", value])
+            .await;
+        assert_eq!(reply, "+OK\r\n", "{value}");
+        assert_eq!(read(&client.cmd(get).await), expected);
+        current = expected;
+    }
+    for refused in ["-1", "abc", "1.5mb"] {
+        let reply = client
+            .cmd(["CONFIG", "SET", "setrange-max-gap", refused])
+            .await;
+        assert_eq!(
+            reply,
+            "-ERR CONFIG SET failed (possibly related to argument 'setrange-max-gap') - \
+             argument must be a memory value\r\n",
+            "{refused:?}"
+        );
+        assert_eq!(read(&client.cmd(get).await), current);
+    }
 }
 
 #[tokio::test]

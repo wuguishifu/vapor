@@ -125,7 +125,7 @@ waits unless `client-output-buffer-limit` says so.
 ## Configuration
 
 Each setting is a flag, and can also be given as an environment variable. The names are
-Redis's.
+Redis's, but for `setrange-max-gap`, which is vapor's own.
 
 <!-- The configuration table is generated from config.rs: see crates/vapor-server/tests/it/docs.rs. -->
 | Flag | Variable | Default | |
@@ -142,6 +142,7 @@ Redis's.
 | `--tcp-keepalive` | `VAPOR_TCP_KEEPALIVE` | `300` | Seconds between TCP keepalive probes on idle connections. 0 turns them off. |
 | `--maxclients` | `VAPOR_MAXCLIENTS` | `10000` | The most clients connected at once. |
 | `--proto-max-bulk-len` | `VAPOR_PROTO_MAX_BULK_LEN` | `0` | The longest argument accepted, e.g. 512mb. 0 is no limit. |
+| `--setrange-max-gap` | `VAPOR_SETRANGE_MAX_GAP` | `512mb` | The most zeros one SETRANGE may add between the end of a value and its offset, e.g. 1gb. 0 is no limit. |
 | `--client-output-buffer-limit` | `VAPOR_CLIENT_OUTPUT_BUFFER_LIMIT` | `normal 0 0 0` | Close a client that leaves this many bytes of replies unread, as Redis's setting does: normal &lt;hard&gt; &lt;soft&gt; &lt;seconds&gt;. 0 is no limit. |
 | `--loglevel` | `VAPOR_LOGLEVEL` | `notice` | How much to log: debug, verbose, notice or warning. |
 <!-- End of the generated configuration table. -->
@@ -152,9 +153,9 @@ Redis's.
 - A setting that makes no sense (`--hz 0`, a policy vapor doesn't have) stops the server at
   startup with an error.
 - `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `requirepass`,
-  `timeout`, `proto-max-bulk-len` and `client-output-buffer-limit` while the server runs. The
-  others are read once at startup, and `CONFIG SET` refuses them as Redis refuses a setting it
-  can't change. `CONFIG GET` answers for all of them.
+  `timeout`, `proto-max-bulk-len`, `setrange-max-gap` and `client-output-buffer-limit` while the
+  server runs. The others are read once at startup, and `CONFIG SET` refuses them as Redis
+  refuses a setting it can't change. `CONFIG GET` answers for all of them.
 - `client-output-buffer-limit` is Redis's setting, in Redis's format: `normal 256mb 64mb 60`
   closes a client that has 256 MB of replies it hasn't read, or has had 64 MB of them for 60
   seconds. A large value in a reply counts by its length, so set it above the largest value a
@@ -267,7 +268,11 @@ These are deliberate. Anything else that differs is a bug.
 
 - **Strings only.** The commands of other types are unknown commands.
 - **Values can pass 512 MB.** `proto-max-bulk-len` defaults to no limit (0), and `APPEND` and
-  `SETRANGE` have no ceiling of their own.
+  `SETRANGE` can make a value of any length.
+- **One `SETRANGE` adds at most 512 MB of zeros** between the end of the value and its offset, so
+  that a mistaken offset can't fill the machine's memory. A longer gap is refused with an error
+  that names the setting, `setrange-max-gap`; 0 is no limit. Redis, which by default has no
+  strings over 512 MB, refuses the same commands.
 - **Commands from different connections run in parallel.** Each command is still atomic, and
   so is each transaction: while `EXEC` runs, every other command waits, as in Redis.
 - **A download is a snapshot.** A client reading a value gets the bytes it had when the command
