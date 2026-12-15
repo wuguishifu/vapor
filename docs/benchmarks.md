@@ -492,8 +492,7 @@ An earlier measurement, on macOS, before any of this (`MIMALLOC_PURGE_DELAY` at 
 
 Four findings, each with the experiment behind it and a proposed fix, in order of what they're
 worth. The experiments were run on throwaway copies of the code at commit `8a6c839`. The first
-and the third have since been fixed, and say what was done. The second is for a follow-up to
-decide on, and the code it would change is the same on main now.
+three have since been fixed, and say what was done.
 
 ### 1. Writes stopped scaling: two shared atomics per chunk
 
@@ -738,7 +737,9 @@ The two numbers were chosen from the measurements below. They were taken on 15 D
 the machine under [Method](#method), from the fix on top of commit `cb7e828`, with no
 `MIMALLOC_*` variable set, which is how the binary runs now. "main" is `cb7e828` itself, and
 "never" is the new loop with yielding turned off. Each row was measured three times, some minutes
-apart, and each cell is the range of the three.
+apart, and each cell is the range of the three. Main moved to `2d9a19c` before this was merged,
+and the sweeps weren't run again on it. The two numbers chosen were, and what they're worth on
+that base comes after the sweeps.
 
 **How many bytes.** 64 MiB transfers, 8 probes, two 6 s runs put together, with the idle control
 server alongside. Throughput is the transfer connections' during the run.
@@ -823,31 +824,63 @@ pipeline that deep, where 128 takes a sixth, so that's the number. 512 would tak
 less and leave another 0.1 to 0.3 ms at the tail, if the single deep pipeline turns out to matter
 more than this allows.
 
+**Before and after on the newer main.** `2d9a19c` changed how memory is counted, and with it what
+a `SET` costs, so the comparison was made again there: main at `2d9a19c` and the fix on top of
+it, with its two numbers at 1 MiB and 256, three passes of each, taking turns, with nothing else
+running. Each cell is the range of the three.
+
+| | main | with the fix | idle control |
+|---|---|---|---|
+| one 64 MiB transfer: `PING` p50 | 0.62–0.75 ms | 46–49 µs | 36–40 µs |
+| p99 | 7.3–7.5 ms | 1.9–2.0 ms | 0.53–0.61 ms |
+| p99.9 | 8.7–9.4 ms | 2.5 ms | 0.60–0.66 ms |
+| the transfer's throughput | 10.6–10.9 GiB/s | 9.8 GiB/s | |
+| four transfers: `PING` p50 | 1.40–1.42 ms | 1.34–1.36 ms | 1.33–1.39 ms |
+| p99.9 | 7.0–7.5 ms | 2.2–2.3 ms | 2.2–2.3 ms |
+| their throughput | 10.8–11.0 GiB/s | 11.1–11.2 GiB/s | |
+| one deep pipeline: `PING` p50 | 1.08–1.11 ms | 25–30 µs | 26–32 µs |
+| p99 | 2.2–2.3 ms | 86–99 µs | 82–130 µs |
+| four deep pipelines: `PING` p50 | 1.11–1.34 ms | 57–59 µs | 48–60 µs |
+| p99 | 5.6–6.5 ms | 144–157 µs | 121–129 µs |
+| p99.9 | 6.9–8.9 ms | 221–253 µs | 155–171 µs |
+| one deep pipeline alone, `SET`s a second | 4.45–4.61 million | 4.09–4.11 million | |
+| `large`, one connection, no probes: up | 14.8 GiB/s | 14.5–14.6 GiB/s | |
+| down | 10.7–10.9 GiB/s | 10.2–10.5 GiB/s | |
+| `large`, four connections: up | 11.2–11.4 GiB/s | 10.9–11.7 GiB/s | |
+| down | 9.5 GiB/s | 10.0–10.1 GiB/s | |
+
+It's what the sweeps said. Other clients' commands take what an idle server's take at the
+median, during a transfer and during a deep pipeline, where they took a millisecond. One transfer
+gives up a tenth of its throughput while they're served; alone it gives up 1 to 2% going up and 2
+to 6% coming down. One deep pipeline gives up a tenth. Four transfers give up nothing.
+
 **What it costs everything else.** A connection that waits between commands, or between
-batches, never yields, so the rest should be as it was. `redis-benchmark` with 50 connections
-against main and the fix, both servers up, taking turns, the order swapped each round; the median
-of six rounds of a million commands, and the range:
+batches, never yields, so the rest should be as it was. `redis-benchmark -t ping,set,get` with
+50 connections against main at `2d9a19c` and the fix on top of it, both servers up, taking
+turns, the order swapped each round, with nothing else running; the median of six rounds of a
+million commands, and the range:
 
 | | main | with the fix |
 |---|---|---|
-| `-P 16` `PING_INLINE` | 2.22 million (1.83–2.46) | 2.23 million (2.17–2.39) |
-| `-P 16` `PING_MBULK` | 2.32 million (1.93–2.42) | 2.27 million (2.11–2.44) |
-| `-P 16` `SET` | 1.68 million (1.67–1.73) | 1.66 million (1.61–1.68) |
-| `-P 16` `GET` | 1.90 million (1.88–1.95) | 1.90 million (1.89–1.98) |
-| no pipeline, `PING_INLINE` | 173,900 (160,500–176,300) | 174,200 (173,100–175,700) |
-| no pipeline, `PING_MBULK` | 176,100 (159,000–177,700) | 175,300 (171,200–176,900) |
-| no pipeline, `SET` | 166,800 (151,000–168,600) | 165,000 (164,100–166,300) |
-| no pipeline, `GET` | 173,900 (168,400–175,300) | 171,600 (169,300–175,400) |
+| `-P 16` `PING_INLINE` | 2.36 million (2.30–2.46) | 2.30 million (2.21–2.43) |
+| `-P 16` `PING_MBULK` | 2.43 million (2.36–2.49) | 2.41 million (2.35–2.44) |
+| `-P 16` `SET` | 1.81 million (1.80–1.83) | 1.80 million (1.79–1.80) |
+| `-P 16` `GET` | 1.94 million (1.89–1.97) | 1.92 million (1.90–1.96) |
+| no pipeline, `PING_INLINE` | 182,200 (181,200–183,400) | 179,800 (179,000–180,800) |
+| no pipeline, `PING_MBULK` | 182,900 (182,100–184,600) | 180,700 (179,700–181,400) |
+| no pipeline, `SET` | 172,200 (170,400–175,000) | 169,900 (165,500–170,900) |
+| no pipeline, `GET` | 180,900 (179,700–181,500) | 178,700 (177,500–179,800) |
 
-Pipelined, they're the same. Without a pipeline the fix is about 1% behind in three of the four,
-which is inside the range here; two more runs, taken while another job had half the machine, put
-it 2 to 6% behind. (The six rounds were of a build with a byte count of 4 MiB, which none of
-these connections reaches, and the two later runs of one with 1 MiB.) The new loop does a little
-more for each command than the old one did (it notes what's waiting for `CLIENT LIST`, and checks
-it against the limit), which hasn't been measured on its own.
+It isn't quite as it was. Without a pipeline the fix answers 1.2 to 1.4% fewer commands in all
+four rows, and the ranges hardly meet, so that's a cost and not the machine. With 16 in flight
+it's 1 to 3% behind at the median with ranges that overlap. The new loop does a little more for
+each command than the old one did (it notes what's waiting for `CLIENT LIST`, and checks it
+against the limit), which hasn't been measured on its own. An earlier pass, on `cb7e828`, had
+found the two level with a pipeline and the fix about 1% behind without one, on a machine too
+busy to tell.
 
 Large values sent and fetched one at a time lose nothing. The `large` scenario on one connection,
-two runs of each, with yielding off and at 1 MiB:
+two runs of each on `cb7e828`, with yielding off and at 1 MiB:
 
 | | yielding off | every 1 MiB |
 |---|---|---|
@@ -856,10 +889,11 @@ two runs of each, with yielding off and at 1 MiB:
 | 4 MiB values, up | 13.77–13.96 GiB/s | 13.50–13.93 GiB/s |
 | 4 MiB values, down | 15.27–15.35 GiB/s | 15.17–15.22 GiB/s |
 
-And one 256 MiB value sent and fetched by a Python client, nine round trips against each of main
-and the fix, taking turns: 8.1 to 10.1 GB/s up on main (and one of 5.6) against 8.3 to 9.3 with
-the fix, and 7.5 to 9.0 down against 7.7 to 8.9. With ten other processes keeping ten cores busy,
-both fell to between 3.6 and 7.9 GB/s and stayed level with each other.
+And one 256 MiB value sent and fetched by a Python client, 18 round trips against each of main
+at `2d9a19c` and the fix, taking turns: 9.4 to 10.0 GB/s up on main against 9.2 to 10.0 with the
+fix, with medians of 9.76 and 9.72, and 8.2 to 9.8 down against 8.2 to 10.0, with medians of 8.40
+and 8.32. With ten other processes keeping ten cores busy, on the earlier base, both fell to
+between 3.6 and 7.9 GB/s and stayed level with each other.
 
 ### 3. Freed memory wasn't going back to the system
 
