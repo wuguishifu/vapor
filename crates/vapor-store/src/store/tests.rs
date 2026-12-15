@@ -9,6 +9,7 @@ use super::shard::KEY_OVERHEAD;
 use super::*;
 use crate::ManualClock;
 
+mod across;
 mod basics;
 mod expiry;
 mod gates;

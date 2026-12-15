@@ -15,7 +15,7 @@ mod shard;
 mod tests;
 mod watch;
 
-pub use db::Db;
+pub use db::{Db, FlushedKeys};
 pub use gate::{ExclusiveGate, SharedGate};
 pub use guard::{EntryMut, EntryRef, Guard};
 pub use watch::Watcher;
@@ -247,6 +247,50 @@ impl Store {
     /// database is emptied as [`Db::flush`] empties it, one after another.
     pub fn flush_all(&self) -> usize {
         self.keyspace.dbs.iter().map(Db::flush).sum()
+    }
+
+    /// Removes every key of every database as [`flush_all`](Store::flush_all) does, and hands
+    /// them to the caller rather than freeing them, as [`Db::flush_detached`] does: for
+    /// `FLUSHALL ASYNC`.
+    pub fn flush_all_detached(&self) -> FlushedKeys {
+        let mut flushed = FlushedKeys::default();
+        for db in &self.keyspace.dbs {
+            flushed.append(db.flush_detached());
+        }
+        flushed
+    }
+
+    /// Locks `keys_a` in database `a` and `keys_b` in database `b` together, for a command that
+    /// touches two databases (`COPY ... DB`), and returns a guard of each, in that order.
+    /// Everything done through the two between them is atomic, and they work with one reading
+    /// of the clock.
+    ///
+    /// The shards are locked in one fixed order, the database's index and then the shard's, so
+    /// this can't deadlock with another pair, nor with a guard of one database. The two guards
+    /// count as one for the rule that a thread holds one guard at a time: take them together,
+    /// and drop both before taking another.
+    ///
+    /// Panics if `a` and `b` are the same database: lock its keys with one [`Db::lock`].
+    pub fn lock_pair(
+        &self,
+        a: usize,
+        keys_a: &[&[u8]],
+        b: usize,
+        keys_b: &[&[u8]],
+    ) -> (Guard<'_>, Guard<'_>) {
+        assert_ne!(a, b, "a pair of guards is of two databases");
+        gate::guards_made("Store::lock_pair", 2);
+        let (db_a, db_b) = (self.db(a), self.db(b));
+        let (locks_a, locks_b) = if a < b {
+            let locks_a = db_a.lock_shards_of(keys_a);
+            (locks_a, db_b.lock_shards_of(keys_b))
+        } else {
+            let locks_b = db_b.lock_shards_of(keys_b);
+            (db_a.lock_shards_of(keys_a), locks_b)
+        };
+        // Read once every lock is held, as a single guard reads it.
+        let now = self.core().now();
+        (Guard::at(db_a, locks_a, now), Guard::at(db_b, locks_b, now))
     }
 
     /// Removes every key whose time has come, a bounded batch per lock, and returns how many.

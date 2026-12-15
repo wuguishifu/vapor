@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use super::guard::{Guard, Locks};
 use super::key::Key;
-use super::shard::{Bin, Cause, Garbage, KEY_OVERHEAD, Locked, Slot, is_due};
+use super::shard::{self, Bin, Cause, Garbage, KEY_OVERHEAD, Locked, Slot, is_due};
 use super::watch::Flag;
 use super::{Core, StoreStats, Value, gate};
 
@@ -49,7 +49,13 @@ impl Db {
     /// in a shard it didn't lock.
     pub fn lock(&self, keys: &[&[u8]]) -> Guard<'_> {
         gate::guard_made("Db::lock");
-        let locks = match keys {
+        let locks = self.lock_shards_of(keys);
+        Guard::new(self, locks)
+    }
+
+    /// Locks the shards that hold `keys`, in index order, for a guard the caller makes.
+    pub(super) fn lock_shards_of(&self, keys: &[&[u8]]) -> Locks<'_> {
+        match keys {
             [key] => {
                 let index = self.shard_of(self.hash(key));
                 Locks::One(index, self.slots[index].shard.lock())
@@ -65,8 +71,7 @@ impl Db {
                 let lock = |index: usize| (index, self.slots[index].shard.lock());
                 Locks::Many(shards.into_iter().map(lock).collect())
             }
-        };
-        Guard::new(self, locks)
+        }
     }
 
     /// Locks every shard, for commands that take the whole database at once.
@@ -225,6 +230,23 @@ impl Db {
         (looked_at, end)
     }
 
+    /// Counts `hits` lookups that found their key, for a command that reads keys other than
+    /// through a guard: `SCAN ... TYPE`, which Redis counts as a read of each key whose type it
+    /// checks. The count goes on one shard's counter, under that shard's lock, which is how
+    /// the counters are kept.
+    ///
+    /// Call this holding no [`Guard`]: it locks a shard.
+    pub fn count_hits(&self, hits: u64) {
+        gate::no_guard_held("Db::count_hits");
+        if hits == 0 {
+            return;
+        }
+        let _shard = self.slots[0].shard.lock();
+        let counter = &self.slots[0].counts.hits;
+        let count = counter.load(Ordering::Relaxed);
+        counter.store(count.wrapping_add(hits), Ordering::Relaxed);
+    }
+
     /// A key picked at random, each key being as likely as any other, or `None` if the database
     /// is empty. Never a key that has expired.
     ///
@@ -291,21 +313,31 @@ impl Db {
     /// new ones, and unlocked. Counting what they took and freeing it happen after that, with
     /// no lock held.
     pub fn flush(&self) -> usize {
-        let flushed = self.lock_all().take_all();
-        let mut removed = 0;
+        let flushed = self.flush_detached();
+        let removed = flushed.len();
+        if !flushed.is_empty() {
+            let mut bin = Bin::default();
+            bin.push(Garbage::Flushed(flushed.shards));
+            gate::keep(self.core.id(), &mut bin);
+        }
+        removed
+    }
+
+    /// Removes every key as [`flush`](Db::flush) does, and hands them to the caller rather than
+    /// freeing them, for `FLUSHDB ASYNC` to free on another thread. The keys are uncounted
+    /// already; their values stay counted until what this returns is dropped, which is when
+    /// they're freed.
+    pub fn flush_detached(&self) -> FlushedKeys {
+        let shards = self.lock_all().take_all();
+        let mut len = 0;
         let mut counted = 0;
-        for shard in &flushed {
-            removed += shard.entries.len();
+        for shard in &shards {
+            len += shard.entries.len();
             let keys = shard.entries.keys();
             counted += keys.map(|key| key.len() as u64 + KEY_OVERHEAD).sum::<u64>();
         }
         self.core.memory.uncount(counted);
-        if !flushed.is_empty() {
-            let mut bin = Bin::default();
-            bin.push(Garbage::Flushed(flushed));
-            gate::keep(self.core.id(), &mut bin);
-        }
-        removed
+        FlushedKeys { shards, len }
     }
 
     /// Removes up to a batch of the keys of shard `index` that were due at `now`, soonest
@@ -394,6 +426,42 @@ impl Db {
             stats.keyspace_hits += counts.hits.load(Ordering::Relaxed);
             stats.keyspace_misses += counts.misses.load(Ordering::Relaxed);
         }
+    }
+}
+
+/// The keys and values a flush took out, for the caller to free where it suits it
+/// ([`Db::flush_detached`], [`Store::flush_all_detached`](super::Store::flush_all_detached)).
+/// Dropping this frees them, which takes time in proportion to the values' size. It's `Send`,
+/// so that can be on another thread.
+#[derive(Default)]
+#[must_use = "dropping it frees what was flushed, here and now"]
+pub struct FlushedKeys {
+    shards: Vec<shard::Flushed>,
+    len: usize,
+}
+
+impl FlushedKeys {
+    /// How many keys were flushed.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Adds what another flush took out.
+    pub(super) fn append(&mut self, mut other: FlushedKeys) {
+        self.shards.append(&mut other.shards);
+        self.len += other.len;
+    }
+}
+
+impl fmt::Debug for FlushedKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlushedKeys")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
     }
 }
 

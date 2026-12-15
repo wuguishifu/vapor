@@ -21,8 +21,8 @@ pub use blob::{Blob, BlobReader, BlobWriter, Displaced};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use memory::{Memory, OutOfMemory, Reservation};
 pub use store::{
-    Db, EntryMut, EntryRef, EvictionPolicy, ExclusiveGate, Expiry, Guard, SharedGate, Store,
-    StoreConfig, StoreStats, Value, Watcher,
+    Db, EntryMut, EntryRef, EvictionPolicy, ExclusiveGate, Expiry, FlushedKeys, Guard, SharedGate,
+    Store, StoreConfig, StoreStats, Value, Watcher,
 };
 
 /// How many bytes a chunk of a value holds at most, unless [`StoreConfig::chunk_size`] says
