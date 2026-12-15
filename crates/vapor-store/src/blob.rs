@@ -266,6 +266,17 @@ impl Blob {
         self.splice(offset, other)
     }
 
+    /// Whether something else holds this value whole: a reader that hasn't finished, or a clone
+    /// (another key's copy). Dropping a shared blob frees nothing until that other holder lets
+    /// go, which is why eviction passes over one. O(1).
+    ///
+    /// It looks at the list of chunks, not at each chunk, so a value that shares only some of
+    /// its chunks (a reader of a short range of it, or a copy that has since been changed in
+    /// part) isn't shared by this measure: dropping it frees the rest.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
+    }
+
     /// Bytes counted in [`Memory`] for this value's chunks. A chunk shared with another value is
     /// counted in full here too. O(1).
     pub fn memory_usage(&self) -> u64 {

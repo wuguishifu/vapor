@@ -7,6 +7,7 @@ use foldhash::quality::SeedableRandomState;
 use crate::{Blob, Clock, Memory, OutOfMemory, Reservation, SystemClock};
 
 mod db;
+mod evict;
 mod gate;
 mod guard;
 mod key;
@@ -16,6 +17,7 @@ mod tests;
 mod watch;
 
 pub use db::{Db, FlushedKeys};
+pub use evict::{DEFAULT_SAMPLES, MAX_SAMPLES};
 pub use gate::{ExclusiveGate, SharedGate};
 pub use guard::{EntryMut, EntryRef, Guard};
 pub use watch::{WatchSignal, Watcher};
@@ -35,6 +37,9 @@ pub struct StoreConfig {
     pub maxmemory: u64,
     /// What to drop when a write doesn't fit under the limit.
     pub maxmemory_policy: EvictionPolicy,
+    /// How many keys the LRU policies look at for each key they evict (`maxmemory-samples`),
+    /// from 1 to [`MAX_SAMPLES`].
+    pub maxmemory_samples: usize,
 }
 
 impl Default for StoreConfig {
@@ -45,6 +50,7 @@ impl Default for StoreConfig {
             chunk_size: crate::DEFAULT_CHUNK_SIZE,
             maxmemory: 0,
             maxmemory_policy: EvictionPolicy::NoEviction,
+            maxmemory_samples: DEFAULT_SAMPLES,
         }
     }
 }
@@ -103,6 +109,14 @@ impl Value {
             Value::String(blob) => blob.memory_usage(),
         }
     }
+
+    /// Whether something else holds this value whole, so that dropping it would free nothing
+    /// now: see [`Blob::is_shared`]. O(1).
+    pub fn is_shared(&self) -> bool {
+        match self {
+            Value::String(blob) => blob.is_shared(),
+        }
+    }
 }
 
 /// What happens to a key's expiry when its value is set.
@@ -156,6 +170,8 @@ struct Core {
     frozen: AtomicU64,
     /// An [`EvictionPolicy`], by its number.
     policy: AtomicU8,
+    /// What the threads making room under the limit share.
+    pressure: evict::Pressure,
     /// Hashes keys, under a seed picked when the store was made.
     hasher: SeedableRandomState,
     /// The bits of a key's hash that are kept. Tests clear most of them, so that keys share
@@ -207,6 +223,7 @@ impl Store {
             gate: gate::Gate::new(),
             frozen: AtomicU64::new(0),
             policy: AtomicU8::new(config.maxmemory_policy.number()),
+            pressure: evict::Pressure::new(config.maxmemory_samples),
             hasher: SeedableRandomState::random(),
             #[cfg(test)]
             hash_mask: AtomicU64::new(u64::MAX),
@@ -336,14 +353,37 @@ impl Store {
     /// Reserves room for a value of `bytes` about to be read in. If it doesn't fit, makes room
     /// first: drops every expired key, then evicts by the policy. Fails if that isn't enough.
     ///
+    /// What's evicted to make room is freed before this returns, even on a thread that holds
+    /// the gate. Several threads making room at once evict about what they need between them:
+    /// see "Memory limit" in `docs/design.md`.
+    ///
     /// Call this holding no [`Guard`]: making room locks shards. Holding the gate is fine.
     pub fn reserve(&self, bytes: u64) -> Result<Reservation, OutOfMemory> {
+        gate::no_guard_held("Store::reserve");
         let memory = self.memory();
-        if let Ok(reservation) = memory.try_reserve(bytes) {
+        // Room that other callers are making for themselves isn't taken from under them: while
+        // any are waiting, a reservation joins them rather than going ahead.
+        if !self.anyone_waiting()
+            && let Ok(reservation) = memory.try_reserve(bytes)
+        {
             return Ok(reservation);
         }
-        self.make_room();
-        memory.try_reserve(bytes)
+        // Counted as waited for while room is made, so that whoever else is making room at
+        // the same time makes it for this too, and doesn't stop short thinking it's done. A
+        // value that couldn't fit under the limit if the store were empty isn't: nothing is
+        // evicted for it.
+        let limit = memory.limit();
+        let _wanted = (bytes <= limit).then(|| self.want(bytes));
+        for _ in 0..MAKE_ROOM_TRIES {
+            let progress = self.make_room(bytes);
+            if let Ok(reservation) = memory.try_reserve(bytes) {
+                return Ok(reservation);
+            }
+            if !progress {
+                break;
+            }
+        }
+        Err(OutOfMemory)
     }
 
     /// Checks the limit before a command that adds data runs, making room as
@@ -351,26 +391,43 @@ impl Store {
     ///
     /// Call this holding no [`Guard`].
     pub fn ensure_memory(&self) -> Result<(), OutOfMemory> {
-        let memory = self.memory();
-        if !memory.is_over_limit() {
+        gate::no_guard_held("Store::ensure_memory");
+        if !self.observe_limit() {
             return Ok(());
         }
-        self.make_room();
-        if memory.is_over_limit() {
-            Err(OutOfMemory)
-        } else {
-            Ok(())
+        for _ in 0..MAKE_ROOM_TRIES {
+            let progress = self.make_room(0);
+            if !self.observe_limit() {
+                return Ok(());
+            }
+            if !progress {
+                break;
+            }
         }
+        Err(OutOfMemory)
     }
 
-    /// Frees what can be freed when a write doesn't fit under the limit, in the order "Memory
-    /// limit" in `docs/design.md` gives. The caller checks the limit again afterwards.
-    fn make_room(&self) {
+    /// Frees what can be freed when a write of `want` more bytes doesn't fit under the limit,
+    /// in the order "Memory limit" in `docs/design.md` gives, and waits for frees other threads
+    /// have in flight. The caller checks the limit again afterwards. Returns whether making
+    /// room again could help, if there still isn't enough: something was removed, by this
+    /// thread or another, or eviction stopped short of getting stuck, because other threads'
+    /// evictions were to make the room (which a write on yet another thread may have taken).
+    fn make_room(&self, want: u64) -> bool {
         // 1. Every key that has already expired, under every policy: as far as any client can
         //    tell, those are gone already.
-        self.sweep_expired();
-        // 2. Evict by the policy. This is where eviction goes: until then, a store that's
-        //    still short of room refuses the write, which is what `noeviction` does anyway.
+        let mut progress = self.sweep_expired() > 0;
+        // 2. Evict by the policy, unless the write couldn't fit even in an empty store.
+        let limit = self.memory().limit();
+        if limit != 0 && want <= limit {
+            let (removed, stuck) = self.evict(self.maxmemory_policy());
+            progress |= removed > 0 || !stuck;
+        }
+        // Others' evictions count towards this caller's room as soon as they've taken their
+        // keys out, so it may have stopped before its room is there: it waits for them.
+        progress |= self.frees_in_flight() > 0;
+        self.wait_for_frees(want);
+        progress
     }
 
     pub fn set_maxmemory_policy(&self, policy: EvictionPolicy) {
@@ -430,6 +487,12 @@ impl fmt::Debug for Store {
             .finish_non_exhaustive()
     }
 }
+
+/// How many times `reserve` and `ensure_memory` make room before they give up, as long as each
+/// time gets somewhere: again when the room made was taken by another thread's write first. Many
+/// threads writing at the limit at once each lose a few of those races; a store that can't make
+/// room at all gives up after the first.
+const MAKE_ROOM_TRIES: usize = 32;
 
 /// How many shards a database gets when the configuration doesn't say: sixteen for every core,
 /// as a power of two, and between 16 and 1024.

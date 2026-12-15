@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::support::Client;
 
-fn vapor() -> Command {
+pub(crate) fn vapor() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
     // Whatever the tests themselves were run with.
     for (name, _) in std::env::vars_os() {
@@ -83,14 +83,14 @@ fn a_setting_that_makes_no_sense_is_refused_at_startup() {
 }
 
 /// A server started as a process, on a port the system picked.
-struct Process {
-    child: Child,
-    addr: SocketAddr,
+pub(crate) struct Process {
+    pub(crate) child: Child,
+    pub(crate) addr: SocketAddr,
     log: std::sync::mpsc::Receiver<String>,
 }
 
 impl Process {
-    fn start(mut command: Command) -> Process {
+    pub(crate) fn start(mut command: Command) -> Process {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

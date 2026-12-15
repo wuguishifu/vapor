@@ -141,7 +141,7 @@ impl Differential {
         for reset in [
             "CONFIG SET requirepass \"\"",
             "FLUSHALL",
-            "CONFIG SET maxmemory 0 maxmemory-policy noeviction timeout 0",
+            "CONFIG SET maxmemory 0 maxmemory-policy noeviction maxmemory-samples 5 timeout 0",
             "CONFIG SET proto-max-bulk-len 536870912",
             // A test's own vapor counts hits, misses and expired keys from zero, and so does
             // the oracle once it's told to: FLUSHALL leaves its counters as they were.

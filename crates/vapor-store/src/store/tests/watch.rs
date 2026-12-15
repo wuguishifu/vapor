@@ -68,7 +68,10 @@ const CHANGES: [(&str, Change); 15] = [
         assert_eq!(store.sweep_expired(), 1);
     }),
     ("eviction", |store, _| {
-        assert!(store.db(0).lock(&[b"key"]).evict(b"key"));
+        store.set_maxmemory_policy(EvictionPolicy::AllKeysRandom);
+        store.memory().set_limit(1);
+        assert!(store.ensure_memory().is_ok());
+        assert_eq!(store.stats().evicted_keys, 1);
     }),
     ("flush", |store, _| {
         assert_eq!(store.db(0).flush(), 1);
@@ -195,7 +198,6 @@ fn a_key_that_does_not_exist_can_be_watched() {
     let mut guard = db.lock(&[b"key"]);
     assert!(!guard.remove(b"key"));
     assert!(guard.take(b"key").is_none());
-    assert!(!guard.evict(b"key"));
     assert!(!guard.set_expiry(b"key", Some(START + 5)));
     assert!(!guard.set_expiry(b"key", None));
     assert!(guard.get(b"key").is_none());

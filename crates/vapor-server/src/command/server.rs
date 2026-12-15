@@ -1,6 +1,7 @@
 //! The server commands: what a client asks about the server, and `SHUTDOWN`.
 
 use bytes::Bytes;
+use tracing::warn;
 use vapor_store::EvictionPolicy;
 
 use super::registry;
@@ -338,6 +339,7 @@ enum Change {
     RequirePass(Bytes),
     MaxMemory(u64),
     MaxMemoryPolicy(EvictionPolicy),
+    MaxMemorySamples(usize),
     Timeout(u64),
     ProtoMaxBulkLen(u64),
     /// The value is the one vapor always has.
@@ -388,6 +390,20 @@ const SETTINGS: &[Setting] = &[
                     "argument(s) must be one of the following: volatile-lru, volatile-random, \
                      volatile-ttl, allkeys-lru, allkeys-random, noeviction",
                 )
+        }),
+    },
+    Setting {
+        name: "maxmemory-samples",
+        get: |server| number(server.store.maxmemory_samples()),
+        parse: Some(|value| {
+            let samples =
+                super::parse_int(value).ok_or("argument couldn't be parsed into an integer")?;
+            match usize::try_from(samples) {
+                Ok(samples) if (1..=vapor_store::MAX_SAMPLES).contains(&samples) => {
+                    Ok(Change::MaxMemorySamples(samples))
+                }
+                _ => Err("argument must be between 1 and 64 inclusive"),
+            }
         }),
     },
     Setting {
@@ -551,11 +567,16 @@ fn config_set(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
         }
     }
     let server = ctx.server;
+    let mut new_limit = None;
     for change in changes {
         match change {
             Change::RequirePass(password) => server.settings.set_requirepass(password),
-            Change::MaxMemory(limit) => server.memory().set_limit(limit),
+            Change::MaxMemory(limit) => {
+                server.memory().set_limit(limit);
+                new_limit = Some(limit);
+            }
             Change::MaxMemoryPolicy(policy) => server.store.set_maxmemory_policy(policy),
+            Change::MaxMemorySamples(samples) => server.store.set_maxmemory_samples(samples),
             Change::Timeout(seconds) => {
                 server.settings.set_timeout_secs(seconds);
                 // Connections waiting on their sockets are waiting with the old timeout.
@@ -564,6 +585,25 @@ fn config_set(ctx: &mut Context<'_>, args: &[Arg]) -> Reply {
             Change::ProtoMaxBulkLen(len) => server.settings.set_proto_max_bulk_len(len),
             Change::Nothing => {}
         }
+    }
+    // A limit below what's held is acted on at once, as Redis does: the store makes room down
+    // to it now, by the policy, which may have been set in the same command. Under
+    // `noeviction`, or with nothing left it may evict, the store stays over its limit and
+    // commands that add data are refused until it isn't. Either way the setting is accepted.
+    if let Some(limit) = new_limit
+        && limit != 0
+    {
+        let used = server.memory().used();
+        if used > limit {
+            warn!(
+                maxmemory = limit,
+                used,
+                "the new maxmemory is less than what's held: keys will be evicted, or writes \
+                 refused, by the maxmemory-policy"
+            );
+        }
+        // No guard is held here, only the gate, which making room allows.
+        let _ = server.store.ensure_memory();
     }
     Reply::ok()
 }

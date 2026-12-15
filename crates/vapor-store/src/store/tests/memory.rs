@@ -16,7 +16,10 @@ fn a_key_counts_its_bytes_and_a_fixed_estimate() {
     set(db, b"k", value(&store, b""), Expiry::Clear);
     assert_eq!(memory.used(), 1 + KEY_OVERHEAD);
     set(db, long, value(&store, b""), Expiry::At(START + 5));
-    assert_eq!(memory.used(), 1 + 100 + 2 * KEY_OVERHEAD);
+    assert_eq!(
+        memory.used(),
+        1 + 100 + 2 * KEY_OVERHEAD + DEADLINE_OVERHEAD
+    );
 
     // Whatever is done to a key in between, what's uncounted when it goes is what was counted
     // when it came.
@@ -29,11 +32,14 @@ fn a_key_counts_its_bytes_and_a_fixed_estimate() {
     }
     let usage = guard.inspect(b"k").unwrap().memory_usage();
     drop(guard);
-    assert_eq!(memory.used(), usage + 100 + KEY_OVERHEAD);
+    assert_eq!(
+        memory.used(),
+        usage + 100 + KEY_OVERHEAD + DEADLINE_OVERHEAD
+    );
     store.check();
 
     assert!(db.lock(&[b"k"]).remove(b"k"));
-    assert_eq!(memory.used(), 100 + KEY_OVERHEAD);
+    assert_eq!(memory.used(), 100 + KEY_OVERHEAD + DEADLINE_OVERHEAD);
     assert!(db.lock(&[long]).remove(long));
     assert_eq!(memory.used(), 0);
 }
@@ -228,7 +234,7 @@ fn keys_that_have_expired_make_room() {
     }
     set(db, b"stays", value(&store, &[9; 200]), Expiry::Clear);
     let used = memory.used();
-    assert_eq!(used, 4 * counted(1, 200) + counted(5, 200));
+    assert_eq!(used, 4 * expiring(1, 200) + counted(5, 200));
 
     // No room, and nothing has expired.
     assert_eq!(store.reserve(1_000).unwrap_err(), OutOfMemory);

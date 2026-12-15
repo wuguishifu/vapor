@@ -9,7 +9,7 @@ use parking_lot::MutexGuard;
 use super::db::Db;
 use super::key::{Key, Probe};
 use super::shard::{
-    Bin, Cause, Entry, Flushed, Garbage, KEY_OVERHEAD, Locked, Shard, bump, is_due,
+    Bin, Cause, Entry, Flushed, Garbage, Locked, Shard, bump, is_due, key_overhead,
 };
 use super::watch::{WatchTable, Watcher};
 use super::{Expiry, Value, gate};
@@ -162,7 +162,7 @@ impl<'a> Guard<'a> {
     pub fn set(&mut self, key: &[u8], value: Value, expiry: Expiry) {
         let (mut shard, key) = self.locked(key);
         let index = match shard.find(key) {
-            Some(index) => {
+            Some(mut index) => {
                 let entry = &mut shard.shard.entries[index];
                 let replaced = std::mem::replace(&mut entry.value, value);
                 entry.last_used = shard.now;
@@ -170,10 +170,10 @@ impl<'a> Guard<'a> {
                 match expiry {
                     Expiry::Keep => {}
                     Expiry::Clear => {
-                        shard.set_deadline(index, None);
+                        shard.set_deadline(&mut index, None);
                     }
                     Expiry::At(at) => {
-                        shard.set_deadline(index, Some(at));
+                        shard.set_deadline(&mut index, Some(at));
                     }
                 }
                 index
@@ -226,7 +226,7 @@ impl<'a> Guard<'a> {
     /// was no expiry to clear.
     pub fn set_expiry(&mut self, key: &[u8], at_ms: Option<u64>) -> bool {
         let (mut shard, key) = self.locked(key);
-        let Some(index) = shard.find(key) else {
+        let Some(mut index) = shard.find(key) else {
             return false;
         };
         match at_ms {
@@ -235,7 +235,7 @@ impl<'a> Guard<'a> {
             Some(at) if at <= shard.now => shard.discard(index, Cause::Removed),
             _ => {
                 shard.shard.entries[index].last_used = shard.now;
-                let changed = shard.set_deadline(index, at_ms);
+                let changed = shard.set_deadline(&mut index, at_ms);
                 if changed || at_ms.is_some() {
                     shard.notify(index);
                 }
@@ -307,11 +307,10 @@ impl<'a> Guard<'a> {
         self.bin.push(garbage);
     }
 
-    /// Removes a key to make room under the memory limit. Returns whether it was there.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "eviction arrives with the memory limit")
-    )]
+    /// Removes a key as eviction does: counted as evicted, and its watchers told. Returns
+    /// whether it was there. For tests that choose the key; the store's own eviction (in
+    /// `evict.rs`) picks keys by the policy and frees them without waiting for the gate.
+    #[cfg(test)]
     pub(crate) fn evict(&mut self, key: &[u8]) -> bool {
         let (mut shard, key) = self.locked(key);
         match shard.find(key) {
@@ -431,9 +430,10 @@ impl<'a> EntryRef<'a> {
     }
 
     /// The bytes counted against the memory limit for this key: the key itself, the fixed
-    /// estimate of its bookkeeping, and its value's chunks (`MEMORY USAGE`).
+    /// estimate of its bookkeeping (more for a key that expires), and its value's chunks
+    /// (`MEMORY USAGE`).
     pub fn memory_usage(&self) -> u64 {
-        self.key_len as u64 + KEY_OVERHEAD + self.value.memory_usage()
+        key_overhead(self.key_len, self.expires_at.is_some()) + self.value.memory_usage()
     }
 }
 

@@ -20,6 +20,7 @@ mod health;
 mod info;
 mod large_args;
 mod lifecycle;
+mod memory;
 mod server;
 mod store;
 

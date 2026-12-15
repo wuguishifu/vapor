@@ -26,10 +26,19 @@ use crate::{Displaced, Memory};
 /// - 48 for the header of the value, and 64 for its first chunk's (see "Memory accounting" in
 ///   `docs/design.md`). Further chunks add 64 bytes for every chunk size of data, which isn't
 ///   counted.
-/// - About 48 for the key's place in the deadline index: 32 in a tree whose nodes are two thirds
-///   full. A key with no expiry doesn't have one, and is counted as if it did. In the use vapor
-///   was built for, every key expires.
-pub(super) const KEY_OVERHEAD: u64 = 288;
+///
+/// A key that expires has a place in the deadline index too, counted as [`DEADLINE_OVERHEAD`]
+/// for as long as it has one.
+pub(super) const KEY_OVERHEAD: u64 = 240;
+
+/// What's counted for a key's place in its shard's deadline index, while it has one: 32 bytes in
+/// a tree whose nodes are two thirds full, about 48.
+pub(super) const DEADLINE_OVERHEAD: u64 = 48;
+
+/// What's counted for a key of `len` bytes, with or without an expiry, besides its value.
+pub(super) fn key_overhead(len: usize, expires: bool) -> u64 {
+    len as u64 + KEY_OVERHEAD + if expires { DEADLINE_OVERHEAD } else { 0 }
+}
 
 /// What a key holds, and when it stops holding it.
 pub(super) struct Entry {
@@ -50,7 +59,10 @@ pub(super) fn is_due(expires_at: Option<u64>, now: u64) -> bool {
 /// A shard's keys. Behind the mutex of its [`Slot`].
 #[derive(Default)]
 pub(super) struct Shard {
-    /// The keys, in an `IndexMap` so that one can be picked at random by its position.
+    /// The keys, in an `IndexMap` so that one can be picked at random by its position. The keys
+    /// that have a deadline come first: the first `deadlines.len()` entries are exactly those,
+    /// so that eviction can pick one of them at random as cheaply as any key, however few
+    /// there are.
     pub(super) entries: IndexMap<Key, Entry, Prehashed>,
     /// Every key that has a deadline, soonest first, so that a sweep finds what's due without
     /// looking at anything that isn't.
@@ -205,18 +217,25 @@ impl<'g> Locked<'g> {
         expires_at: Option<u64>,
     ) -> usize {
         let key = key.to_key();
-        self.memory.count(key.len() as u64 + KEY_OVERHEAD);
+        self.memory
+            .count(key_overhead(key.len(), expires_at.is_some()));
+        let volatile = self.shard.deadlines.len();
         if let Some(at) = expires_at {
             self.shard.deadlines.insert((at, key.clone()));
-            self.deadlines_changed();
         }
         let entry = Entry {
             value,
             expires_at,
             last_used: self.now,
         };
-        let (index, replaced) = self.shard.entries.insert_full(key, entry);
+        let (mut index, replaced) = self.shard.entries.insert_full(key, entry);
         debug_assert!(replaced.is_none(), "inserted a key that was there");
+        if expires_at.is_some() {
+            // It goes at the end of the keys that expire, where the first key that doesn't was.
+            self.shard.entries.swap_indices(index, volatile);
+            index = volatile;
+            self.deadlines_changed();
+        }
         self.len_changed();
         index
     }
@@ -230,6 +249,16 @@ impl<'g> Locked<'g> {
             deadlines,
             watched,
         } = &mut *self.shard;
+        // Taking an entry out moves the last one into its place. A key that expires first trades
+        // places with the last key that expires, so that what moves into its place is a key that
+        // doesn't, and the keys that expire stay first.
+        let volatile = deadlines.len();
+        let index = if index < volatile {
+            entries.swap_indices(index, volatile - 1);
+            volatile - 1
+        } else {
+            index
+        };
         let (key, entry) = entries
             .swap_remove_index(index)
             .expect("an index found under this lock");
@@ -250,7 +279,8 @@ impl<'g> Locked<'g> {
             entries.shrink_to(capacity / 2);
         }
         watched.notify(&key);
-        self.memory.uncount(key.len() as u64 + KEY_OVERHEAD);
+        self.memory
+            .uncount(key_overhead(key.len(), entry.expires_at.is_some()));
         match cause {
             Cause::Removed => {}
             Cause::Expired => bump(&self.counts.expired),
@@ -285,26 +315,46 @@ impl<'g> Locked<'g> {
 
     /// Changes when the entry at `index` expires, and moves it in the deadline index to match.
     /// Returns whether that was a change.
-    pub(super) fn set_deadline(&mut self, index: usize, expires_at: Option<u64>) -> bool {
+    ///
+    /// A key that gains or loses its deadline moves among the entries, to stay among the keys
+    /// that expire or the keys that don't: `index` is updated to where it went.
+    pub(super) fn set_deadline(&mut self, index: &mut usize, expires_at: Option<u64>) -> bool {
         let Shard {
             entries, deadlines, ..
         } = &mut *self.shard;
+        let volatile = deadlines.len();
         let (key, entry) = entries
-            .get_index_mut(index)
+            .get_index_mut(*index)
             .expect("an index found under this lock");
-        if entry.expires_at == expires_at {
+        let old = entry.expires_at;
+        if old == expires_at {
             return false;
         }
         // The index holds the key under its old deadline, so that's taken out and put back
         // under the new one rather than changed where it is.
-        let indexed = match entry.expires_at {
-            Some(old) => deadlines.take(&(old, key.clone())).map(|(_, key)| key),
+        let indexed = match old {
+            Some(at) => deadlines.take(&(at, key.clone())).map(|(_, key)| key),
             None => None,
         };
         if let Some(new) = expires_at {
             deadlines.insert((new, indexed.unwrap_or_else(|| key.clone())));
         }
         entry.expires_at = expires_at;
+        match (old, expires_at) {
+            (None, Some(_)) => {
+                // Now one of the keys that expire: the first key that doesn't makes way.
+                entries.swap_indices(*index, volatile);
+                *index = volatile;
+                self.memory.count(DEADLINE_OVERHEAD);
+            }
+            (Some(_), None) => {
+                // No longer one of them: it trades places with the last of them.
+                entries.swap_indices(*index, volatile - 1);
+                *index = volatile - 1;
+                self.memory.uncount(DEADLINE_OVERHEAD);
+            }
+            _ => {}
+        }
         self.deadlines_changed();
         true
     }
@@ -386,6 +436,13 @@ impl Shard {
             self.deadlines == with_deadline,
             "the deadline index and the entries disagree"
         );
+        for (index, entry) in self.entries.values().enumerate() {
+            assert_eq!(
+                entry.expires_at.is_some(),
+                index < self.deadlines.len(),
+                "the keys that expire aren't all first"
+            );
+        }
         assert_eq!(counts.len.load(Ordering::Relaxed), self.entries.len());
         assert_eq!(counts.expires.load(Ordering::Relaxed), self.deadlines.len());
         assert_eq!(

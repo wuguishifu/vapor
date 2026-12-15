@@ -5,12 +5,13 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::shard::KEY_OVERHEAD;
+use super::shard::{DEADLINE_OVERHEAD, KEY_OVERHEAD};
 use super::*;
 use crate::ManualClock;
 
 mod across;
 mod basics;
+mod evict;
 mod expiry;
 mod gates;
 mod memory;
@@ -29,6 +30,7 @@ fn config(shards: usize) -> StoreConfig {
         chunk_size: 8,
         maxmemory: 0,
         maxmemory_policy: EvictionPolicy::NoEviction,
+        maxmemory_samples: DEFAULT_SAMPLES,
     }
 }
 
@@ -83,6 +85,11 @@ fn bytes(value: &Value) -> Vec<u8> {
 /// made in one go, and so has no spare capacity.
 fn counted(key_len: usize, value_len: usize) -> u64 {
     key_len as u64 + KEY_OVERHEAD + value_len as u64
+}
+
+/// What's counted for such a key when it has an expiry: its place in the deadline index too.
+fn expiring(key_len: usize, value_len: usize) -> u64 {
+    counted(key_len, value_len) + DEADLINE_OVERHEAD
 }
 
 fn set(db: &Db, key: &[u8], value: Value, expiry: Expiry) {
@@ -148,6 +155,36 @@ struct SweepHook;
 impl Drop for SweepHook {
     fn drop(&mut self) {
         AFTER_SWEEP_BATCH.set(None);
+    }
+}
+
+thread_local! {
+    /// What an eviction on this thread calls after each shard it evicted from, once the shard
+    /// and the gate it took are released and before what it removed is freed.
+    static AFTER_EVICT_BATCH: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+/// Called by eviction between releasing a shard and freeing what it removed from it.
+pub(super) fn after_evict_batch() {
+    let hook = AFTER_EVICT_BATCH.take();
+    if let Some(mut hook) = hook {
+        hook();
+        AFTER_EVICT_BATCH.set(Some(hook));
+    }
+}
+
+/// Has evictions on this thread call `hook` after each shard, until the returned value is
+/// dropped.
+fn on_evict_batch(hook: impl FnMut() + 'static) -> EvictHook {
+    AFTER_EVICT_BATCH.set(Some(Box::new(hook)));
+    EvictHook
+}
+
+struct EvictHook;
+
+impl Drop for EvictHook {
+    fn drop(&mut self) {
+        AFTER_EVICT_BATCH.set(None);
     }
 }
 

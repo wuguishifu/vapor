@@ -248,14 +248,16 @@ frees its chunks and gives back the rest of the reservation.
 `Memory` is one counter and one limit per store. Counted in it:
 
 - every chunk, by capacity, from allocation until its last reference is dropped;
-- every key, and a fixed estimate of the bookkeeping per key (288 bytes);
+- every key, and a fixed estimate of the bookkeeping per key (240 bytes, and 48 more while the
+  key has an expiry, for its place in the deadline index);
 - reservations for values still arriving.
 
 A chunk counts itself when it's allocated and uncounts itself when it's dropped, so the counter
 follows the allocations however chunks are shared between values, readers and writers. A
 `BlobWriter` takes a chunk's bytes over from its reservation rather than counting them a second
 time. The keyspace counts keys and their bookkeeping with the same two calls
-(`Memory::count` and `Memory::uncount`), when it inserts and removes them.
+(`Memory::count` and `Memory::uncount`), when it inserts and removes them, and a key's place in
+the deadline index when it gains and loses an expiry.
 
 A chunk shared between values counts once. A value that's deleted while a client is downloading it
 stays counted for as long as that download still holds it, because the memory really is still in
@@ -263,8 +265,10 @@ use.
 
 Not counted on its own: what a value takes besides its chunks. That's 48 bytes a value and 64
 bytes a chunk (the list entry and the chunk's header). The per-key estimate allows for the value
-and its first chunk, along with the key's entry in its shard's tables and in the deadline index.
-Further chunks go uncounted, at 64 bytes for every chunk size of data.
+and its first chunk, along with the key's entry in its shard's tables. Further chunks go
+uncounted, at 64 bytes for every chunk size of data: 0.006% of a value at the default chunk size.
+Counting them would mean a chunk counting more than its capacity, which a reservation for a
+value of known length doesn't allow for, so it's left.
 
 `chunk_size` lives in `Memory` so tests can make it tiny (16 bytes, say) and push small values
 across chunk boundaries. Property tests for `Blob` do exactly that, against a `Vec<u8>` model.
@@ -343,8 +347,9 @@ Entry   { value: Value, expires_at: Option<u64>, last_used }
   `Db::expires_len` add them up. They're kept per shard, written only under the shard's lock,
   because a counter per database would be one cache line every writer fights over. The counters
   for `INFO` (`Store::stats`) are kept the same way.
-- **What's counted.** A key counts its bytes plus 288 for its bookkeeping, when it's added and
-  until it's removed (see [Memory accounting](#memory-accounting)). A shard's tables halve when
+- **What's counted.** A key counts its bytes plus 240 for its bookkeeping, when it's added and
+  until it's removed, and 48 more while it has an expiry (see
+  [Memory accounting](#memory-accounting)). A shard's tables halve when
   they're three quarters empty, so the bookkeeping of keys that have gone goes too.
 
 Two things under a shard's lock take time in proportion to the keys in the shard, neither to the
@@ -401,7 +406,10 @@ one shard at a time, and takes time in proportion to that shard's size whatever 
 shard's keys are in no order, so finding the next few by hash is a pass over all of them.
 
 `random_key` and eviction need a random entry in O(1), which is why a shard's entries are an
-`indexmap` rather than a plain hash map. `random_key` picks a number below the count of all keys
+`indexmap` rather than a plain hash map. The keys that have an expiry come first in it: a key
+that gains one trades places with the first key that has none, and one that loses it with the
+last that has one. So the `volatile-*` policies pick a random key with an expiry as cheaply as
+any key, however few of them there are. `random_key` picks a number below the count of all keys
 and finds whose shard it falls in, from the counts kept per shard, so every key is as likely as
 any other however unevenly they're spread.
 
@@ -702,6 +710,7 @@ Flags named as Redis names its settings, each also readable from the environment
 | `--requirepass` | none | `AUTH <password>` and `AUTH default <password>` |
 | `--maxmemory` | `0` (no limit) | Accepts `512mb`, `4gb` and plain bytes, as Redis does |
 | `--maxmemory-policy` | `noeviction` | See [Memory limit](#memory-limit) |
+| `--maxmemory-samples` | `5` | Keys the LRU policies look at for each they evict, 1 to 64 |
 | `--databases` | `16` | |
 | `--hz` | `10` | Expiry sweeps per second |
 | `--timeout` | `0` (never) | Seconds before an idle connection is closed |
@@ -719,10 +728,12 @@ store would otherwise panic on: no databases, or a chunk size of 0.
 `appendonly` is `no`). Like Redis's, it takes several names and glob patterns, gives each setting
 once, and gives a name back as it was asked for.
 
-`CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `requirepass`, `timeout` and
-`proto-max-bulk-len` while running, several at once if asked, and all of them or none. The first
-two are the store's own (`Memory::set_limit`, `Store::set_maxmemory_policy`), so there's one copy
-of each and it's the one the store follows. Values are
+`CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `requirepass`,
+`timeout` and `proto-max-bulk-len` while running, several at once if asked, and all of them or
+none. The first three are the store's own (`Memory::set_limit`, `Store::set_maxmemory_policy`,
+`Store::set_maxmemory_samples`), so there's one copy of each and it's the one the store follows.
+A `maxmemory` below what's held is acted on before the reply, as Redis does: the store makes room
+down to it by the policy (see [Memory limit](#memory-limit)). Values are
 read as Redis reads them (a memory size goes through a port of its `memtoull`, quirks included)
 and refused in Redis's words. Three things differ, and are listed under
 [Differences from Redis](#differences-from-redis): the other settings are refused as Redis refuses
@@ -763,7 +774,15 @@ holds nothing else that could.
 any number of them by name, and `all`, `everything` and `default` for all of them. Every field
 but `vapor_version` has the name of a field Redis has in the same section.
 
-`expired_keys`, `evicted_keys`, `keyspace_hits` and `keyspace_misses` are `Store::stats`. The
+`expired_keys`, `evicted_keys`, `keyspace_hits` and `keyspace_misses` are `Store::stats`.
+`memory` has `maxmemory`, `maxmemory_human` and `maxmemory_policy`, and on Linux
+`used_memory_rss` and `used_memory_rss_human`, the process's resident memory (`VmRSS`), which is
+what shows whether freed memory went back to the system. `stats` has Redis's
+`total_eviction_exceeded_time` and `current_eviction_exceeded_time`: how long, in milliseconds,
+more has been counted than `maxmemory` allows, in all and in the stretch going on now
+(`Store::limit_exceeded_ms`). The store notices as it checks: before each command that adds data,
+on each tick of the timer, and when `INFO` asks. Under `noeviction` that's the one sign, besides
+`OOM` replies, that the store is full. The
 `keyspace` section has Redis's line for each database that holds a key,
 `db0:keys=2,expires=1,avg_ttl=0,subexpiry=0`, from `Db::len` and `Db::expires_len`. `avg_ttl` is
 always 0: Redis estimates it from the keys it samples to expire, and vapor doesn't sample.
@@ -811,10 +830,12 @@ written under the guard. If the reservation fails, the command fails with `OOM`.
 When either check finds no room, the store makes room in this order:
 
 1. **Drop every key that has already expired.** This happens under every policy, including
-   `noeviction`: an expired key is already gone as far as any client can tell.
+   `noeviction`: an expired key is already gone as far as any client can tell. It's a sweep
+   (see [Expiry](#expiry)), counted in `expired_keys`.
 2. **Evict by the policy**, preferring keys whose memory will actually come back now (a value a
    client is still downloading frees nothing until that download ends).
-3. **Refuse the write** with `OOM`.
+3. **Refuse the write** with `OOM`. A value larger than `maxmemory` itself is refused without
+   evicting anything, since no amount of room would fit it.
 
 | Policy | Evicts |
 |---|---|
@@ -824,11 +845,87 @@ When either check finds no room, the store makes room in this order:
 | `volatile-ttl` | the key that expires soonest |
 
 `volatile-*` policies only consider keys with an expiry. LFU policies aren't implemented, and
-`CONFIG SET` refuses them rather than pretending.
+`CONFIG SET` refuses them rather than pretending. Evicted keys count in `evicted_keys`, and are a
+change to whoever watches them.
+
+**Picking keys.** A shard is picked at random in proportion to how many keys it holds that the
+policy could evict (all of them, or those with an expiry), from the counts each shard keeps where
+they can be read without its lock. Empty shards are never picked, so many of them cost nothing,
+and neither do few keys with an expiry among many without. Within the shard a key is a random
+index, among the first `expires` entries for a `volatile-*` policy (see
+[Scanning](#scanning)).
+
+- **Random**: that key.
+- **LRU**: `maxmemory-samples` keys (5 by default), each from a shard picked that way. The oldest
+  16 seen in one call are kept as a pool, as Redis keeps one, and the oldest of the pool is
+  evicted if it hasn't been used since it was sampled. It's approximate, as Redis's is.
+- **`volatile-ttl`** is exact. Every shard publishes its next deadline without locking, so the
+  shard with the soonest key is a pass over those loads, and its deadline index has its keys in
+  order. Under one lock it evicts up to 16 of them, while they're due no later than any other
+  shard's next key.
+
+**Evicting** a key is: take the gate shared (a transaction sees the keys it started with), lock
+its shard, take the key out, unlock, release the gate, free the value. Nothing is freed under a
+shard lock (rule 2), and what eviction removes doesn't wait for the gate to be released either,
+the way what a command removes does: the caller of `reserve` or `ensure_memory` checks the limit
+again as soon as eviction returns, and it may be a command holding the gate (`SETRANGE`) or
+`EXEC` holding it exclusively. The room has to be there by then.
+
+**Many callers at once.** No lock is held while anyone evicts or frees: a mutex for "one evictor
+at a time" held across the frees would put freeing a gigabyte under a lock. Instead every caller
+works towards one shared target. What's counted, plus the bytes every caller of `reserve` that's
+making room is waiting for (`wanted`), less the bytes evictions have taken out of the keyspace and
+are still freeing (`freeing`), has to come down to `maxmemory`. A caller stops evicting as soon as
+that holds, whoever's evictions made it hold, then waits (a second at most) for the frees in
+flight to land and checks the limit. So a crowd that hits the limit together evicts about what
+the crowd needs between them, and not that much each: over-eviction is at most one key per
+caller, the ones they picked in the moment before they saw each other's. While any caller is
+waiting for room, a new `reserve` joins them rather than taking the room they're making, even
+if it would fit. A caller that still loses the room it made to another thread's write (small
+writes don't reserve, and pass the limit by their key's bookkeeping) tries again, up to 32 times
+while each try gets somewhere.
+
+**What one call does is bounded.** It evicts no more than the store was short when it started
+(by what's counted for the keys), and it gives up after 32 tries in a row that evicted nothing.
+A try locks one shard, or for the LRU policies `maxmemory-samples` shards and then one, each for
+a few pointer operations; `volatile-ttl` also reads every shard's next deadline. Picking shards
+reads every shard's count once per call, about a microsecond per thousand shards.
+
+**Values that are held elsewhere.** `Value::is_shared` says in O(1) whether something else holds a
+value whole: a reader that hasn't finished, or a copy under another key (`COPY`), which shares
+the value until one of them changes. Evicting such a value frees nothing now, so eviction passes
+over it and picks again. When nothing but such values is left, the write fails with `OOM` rather
+than empty the database for no gain. `volatile-ttl` looks past up to 16 shared keys at the front
+of a shard, and a shard whose front is all shared is passed over for the rest of the call.
+
+**A limit lowered while running.** `CONFIG SET maxmemory` below what's held makes room down to it
+before it replies, as Redis does (Redis evicts in `CONFIG SET` too, and carries on in the
+background if that takes long). Under `noeviction` the setting is accepted, nothing goes, and
+commands that add data are refused until enough is freed. The server's timer also makes room on
+each tick while the store is over its limit, as Redis's does, so a store over its limit gets
+back under without waiting for the next write.
 
 **Giving memory back.** Freeing a chunk has to lower the process's resident memory, not just
-vapor's counter. The binary uses mimalloc, and a test checks resident memory after a large batch
-of keys expires. If the allocator holds on to freed chunks, that test is where it shows.
+vapor's counter. The binary uses mimalloc (v3, as the `mimalloc` crate bundles it). Measured on
+Linux, mimalloc does give freed chunks back (`MADV_DONTNEED`), but only once its purge delay has
+passed (a second by default), and only when a later allocation or free gets round to it: after a
+burst of 256 one-megabyte blobs was flushed from an idle server, resident memory stayed at its
+peak, 488 MB, for as long as it was watched. With `MIMALLOC_PURGE_DELAY=0` a freed chunk goes back
+at once, so the image sets it (`Dockerfile`). Neither the crate's features nor its build script
+can change the default, and setting it from inside the process would take `unsafe` (and comes
+too late: mimalloc reads its options when it starts), so it's an environment variable, and a
+server started without it says so in its log. The cost is a system call for each freed chunk and
+page faults when the memory is used again, which for megabyte chunks is small next to copying
+the megabyte.
+
+`tests/it/memory.rs` checks it against the real binary, with the allocator settings it reads from
+the `Dockerfile`: 256 blobs of a megabyte written, then expired, deleted, flushed, or evicted under
+a 64 MB limit, and resident memory must come back to within 32 MB of where it started. Measured
+on Linux (a debug build, as the tests run it), it went from 21 MB to a peak of 294 MB and back to 32 MB after expiring, 30 MB after
+deleting, 20 MB after flushing, and stayed at 85 MB while evicting under the 64 MB limit. With
+mimalloc's default delay the same test fails. It needs `/proc`, so elsewhere it says it's skipped;
+on macOS mimalloc gives memory back with `MADV_FREE_REUSABLE`, which the resident count there
+doesn't show until the system takes the pages.
 
 Replacing a value needs room for the new one while the old one still exists. That's by design:
 the old value stays readable until the new one is complete.
@@ -891,7 +988,7 @@ of them often refuses to start. `ECHO` accepts a large argument and streams it b
   error for when no LFU policy is selected, since vapor has none.
 - Options are compared as Redis compares them, in any case and up to a NUL byte
   (`NX\0anything` is `NX`).
-- `MEMORY USAGE` is what vapor counts for the key: its bytes, 288 for its bookkeeping, and its
+- `MEMORY USAGE` is what vapor counts for the key: its bytes, 240 for its bookkeeping (288 if it expires), and its
   value's chunks. `SAMPLES` is checked and does nothing, since the count is exact.
 
 **Transactions.** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`.
@@ -968,6 +1065,14 @@ Deliberate ones. Anything else that differs is a bug.
   store's chunks. Redis counts a transaction's queue in `used_memory`, as client memory.
 - **Expired keys go in deadline order**, not by sampling, and all of them go before anything is
   evicted.
+- **A value someone is downloading isn't evicted**, nor is one two keys share after `COPY`:
+  evicting it would free nothing. When nothing else is left to evict, a write fails with `OOM`
+  where Redis would evict those keys.
+- **Only commands that add data make room.** Redis evicts before every command while it's over
+  its limit; vapor does before a command that adds data, before a large value is read, in
+  `CONFIG SET maxmemory`, and on each tick of its timer (10 a second by default). A read that
+  comes right after small writes passed the limit sees the keys Redis would have evicted first,
+  until the next tick.
 - **`SCAN` never returns a key twice**, and its cursors aren't Redis's numbers. So the keys a
   step with a small `COUNT` returns, and the hits a step with `TYPE` counts, aren't the ones
   Redis's step would; over a whole scan they are.
@@ -983,7 +1088,7 @@ Deliberate ones. Anything else that differs is a bug.
 - **Memory numbers differ.** vapor counts its own allocations; `used_memory` won't match Redis's
   for the same data.
 - **`INFO` and `CONFIG` cover a subset** of Redis's fields and settings.
-- **`CONFIG SET` changes fewer settings.** Only the five listed under
+- **`CONFIG SET` changes fewer settings.** Only the six listed under
   [Configuration](#configuration). `bind`, `port`, `hz`, `tcp-keepalive`, `maxclients` and
   `loglevel`, which Redis can change while it runs, are read once at startup, and setting one is
   refused the way Redis refuses `databases`: `can't set immutable config`. The LFU policies are
@@ -1122,7 +1227,8 @@ a pull request, and a release all use one recipe.
   from the build context instead, and nothing is compiled: that's how the release job assembles
   the image from the binaries it already built and checked.
 - The **final** stage is `scratch` plus the binary at `/usr/local/bin/vapor`, its entrypoint. It
-  runs as user `65532`, sets `VAPOR_BIND=0.0.0.0`, exposes 6379, and carries the OCI labels
+  runs as user `65532`, sets `VAPOR_BIND=0.0.0.0` and `MIMALLOC_PURGE_DELAY=0` (see "Giving memory
+  back" under [Memory limit](#memory-limit)), exposes 6379, and carries the OCI labels
   (`source`, which links the package to the repository on GHCR, `version` and `revision`
   included).
 - `VAPOR_VERSION` is the version the binary reports; unset or empty, it reports 0.0.0.
@@ -1181,9 +1287,10 @@ What each one delivers:
 7. **Keys and expiry.** The key and expiry commands, with differential tests, including each
    rule for what keeps or clears an expiry.
 8. **Memory limit.** Making room in `reserve` and `ensure_memory`: expired keys first, then the
-   policies. `CONFIG SET maxmemory` and `maxmemory-policy` exist since 5 and change the limit and
-   the setting; here the store starts to follow the policy. `INFO memory`'s eviction fields, and
-   the resident-memory test.
+   policies, with `maxmemory-samples`. `CONFIG SET maxmemory` and `maxmemory-policy` exist since
+   5 and change the limit and the setting; here the store starts to follow the policy, and a
+   lowered limit is acted on at once. `INFO`'s eviction fields, the resident-memory test with
+   the allocator set up to pass it, and the first consumer's workload as a test.
 9. **Transactions.** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, with Redis's rules for
    errors while queueing and for what counts as modifying a watched key. `EXEC` under the
    exclusive gate, run by dispatch. Differential tests of each rule, `WATCH` from a second

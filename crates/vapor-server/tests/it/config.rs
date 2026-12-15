@@ -66,6 +66,7 @@ async fn config_get_by_pattern() {
         "requirepass",
         "maxmemory",
         "maxmemory-policy",
+        "maxmemory-samples",
         "databases",
         "hz",
         "timeout",
@@ -116,7 +117,12 @@ async fn config_get_by_pattern() {
     let max = settings(&d.vapor.cmd("CONFIG GET max*").await);
     assert_eq!(
         max.keys().collect::<Vec<_>>(),
-        ["maxclients", "maxmemory", "maxmemory-policy"]
+        [
+            "maxclients",
+            "maxmemory",
+            "maxmemory-policy",
+            "maxmemory-samples"
+        ]
     );
 }
 
@@ -126,6 +132,7 @@ async fn config_get_reports_how_vapor_was_started() {
         requirepass: Some(PASSWORD.to_owned()),
         maxmemory: 100 * 1024 * 1024,
         maxmemory_policy: vapor_store::EvictionPolicy::AllKeysLru,
+        maxmemory_samples: 10,
         databases: 4,
         hz: 50,
         timeout: 30,
@@ -145,6 +152,7 @@ async fn config_get_reports_how_vapor_was_started() {
         ("requirepass", PASSWORD.to_owned()),
         ("maxmemory", "104857600".to_owned()),
         ("maxmemory-policy", "allkeys-lru".to_owned()),
+        ("maxmemory-samples", "10".to_owned()),
         ("databases", "4".to_owned()),
         ("hz", "50".to_owned()),
         ("timeout", "30".to_owned()),

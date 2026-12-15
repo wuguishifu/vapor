@@ -8,7 +8,9 @@ use vapor_server::config::LogLevel;
 use vapor_server::{Config, Server, health};
 
 // Values are allocated and freed in megabyte chunks by many threads at once, and freeing one
-// has to give the memory back to the system. See "Memory limit" in docs/design.md.
+// has to give the memory back to the system. mimalloc does that once `MIMALLOC_PURGE_DELAY` has
+// passed, and only when something later prompts it: the image sets the delay to 0, so freed
+// chunks go back at once. See "Giving memory back" in docs/design.md.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -59,6 +61,14 @@ async fn serve(config: Config) -> std::io::Result<()> {
             format!("couldn't listen on {bind}:{port}: {error}"),
         )
     })?;
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        // The image sets it. Anywhere else, say why memory may not come back when it's freed.
+        info!(
+            "MIMALLOC_PURGE_DELAY isn't set: freed memory goes back to the system a second or \
+             more after it's freed, and not at all while the server is idle. Set it to 0, as \
+             the image does, to give it back at once"
+        );
+    }
     info!(
         version = vapor_server::VERSION,
         address = %server.local_addr(),

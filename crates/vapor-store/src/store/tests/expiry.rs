@@ -67,9 +67,9 @@ fn every_accessor_removes_a_key_whose_time_has_come() {
         // The key is out of the shard already. Its value is freed with the guard.
         assert_eq!(db.len(), 1, "{name}");
         assert_eq!(db.expires_len(), 1, "{name}");
-        assert_eq!(store.memory().used(), counted(5, 1) + 20, "{name}");
+        assert_eq!(store.memory().used(), expiring(5, 1) + 20, "{name}");
         drop(guard);
-        assert_eq!(store.memory().used(), counted(5, 1), "{name}");
+        assert_eq!(store.memory().used(), expiring(5, 1), "{name}");
         let stats = store.stats();
         assert_eq!(stats.expired_keys, 1, "{name}");
         assert_eq!(stats.evicted_keys, 0, "{name}");
@@ -305,8 +305,11 @@ fn a_sweep_works_in_batches_and_frees_each_with_no_lock_held() {
         set(db, key.as_bytes(), value(&store, &[1; 12]), Expiry::At(at));
     }
     set(db, b"stays", value(&store, b"x"), Expiry::At(START + 1_000));
-    let stays = counted(5, 1);
-    assert_eq!(store.memory().used(), total as u64 * counted(8, 12) + stays);
+    let stays = expiring(5, 1);
+    assert_eq!(
+        store.memory().used(),
+        total as u64 * expiring(8, 12) + stays
+    );
     clock.set(START + 500);
 
     // After each batch: how many keys are left, what's counted, and what's locked.
@@ -340,7 +343,7 @@ fn a_sweep_works_in_batches_and_frees_each_with_no_lock_held() {
         // The keys the batch removed are uncounted, and their values aren't freed yet. The
         // batches before it are freed.
         let unfreed = (after - before) as u64 * 12;
-        let left = (total - after) as u64 * counted(8, 12);
+        let left = (total - after) as u64 * expiring(8, 12);
         assert_eq!(used, left + unfreed + stays, "batch {batch}");
     }
     assert_eq!(store.memory().used(), stays);

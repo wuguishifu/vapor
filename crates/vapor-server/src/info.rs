@@ -51,10 +51,14 @@ pub(crate) fn report(shared: &Shared, wanted: &[Arg]) -> String {
     text
 }
 
-/// Writes `name:value` lines. Writing to a string can't fail.
+/// Writes a section's title and `name:value` lines, or with no title more lines of the section
+/// being written. Writing to a string can't fail.
 macro_rules! fields {
     ($out:expr, $title:literal, { $($name:literal: $value:expr,)* }) => {{
         $out.push_str(concat!("# ", $title, "\r\n"));
+        fields!($out, { $($name: $value,)* });
+    }};
+    ($out:expr, { $($name:literal: $value:expr,)* }) => {{
         $(let _ = write!($out, concat!($name, ":{}\r\n"), $value);)*
     }};
 }
@@ -99,6 +103,17 @@ fn memory(shared: &Shared, out: &mut String) {
     fields!(out, "Memory", {
         "used_memory": used,
         "used_memory_human": human(used),
+    });
+    // What the process holds of the machine's memory, where the system says so without
+    // `unsafe`: Linux, which is where the image runs.
+    if let Some(rss) = resident_memory() {
+        let _ = write!(
+            out,
+            "used_memory_rss:{rss}\r\nused_memory_rss_human:{}\r\n",
+            human(rss)
+        );
+    }
+    fields!(out, {
         "maxmemory": limit,
         "maxmemory_human": human(limit),
         "maxmemory_policy": config::policy_name(shared.store.maxmemory_policy()),
@@ -123,6 +138,7 @@ fn stats(shared: &Shared, out: &mut String) {
     let stats = &shared.stats;
     // The store's own counts, added up over its shards without locking any.
     let keys = shared.store.stats();
+    let (exceeded_total, exceeded_now) = shared.store.limit_exceeded_ms();
     fields!(out, "Stats", {
         "total_connections_received": stats.connections_received.load(Ordering::Relaxed),
         "total_commands_processed": totals.commands,
@@ -132,6 +148,8 @@ fn stats(shared: &Shared, out: &mut String) {
         "rejected_connections": stats.rejected_connections.load(Ordering::Relaxed),
         "expired_keys": keys.expired_keys,
         "evicted_keys": keys.evicted_keys,
+        "total_eviction_exceeded_time": exceeded_total,
+        "current_eviction_exceeded_time": exceeded_now,
         "keyspace_hits": keys.keyspace_hits,
         "keyspace_misses": keys.keyspace_misses,
         "total_error_replies": totals.error_replies,
@@ -174,6 +192,20 @@ fn keyspace(shared: &Shared, out: &mut String) {
             );
         }
     }
+}
+
+/// The process's resident memory in bytes, from `VmRSS` in `/proc/self/status` on Linux. `None`
+/// elsewhere, or if it can't be read.
+fn resident_memory() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kib * 1024)
 }
 
 /// A number of bytes the way Redis rounds one for people: `1.50K`, `2.00G`.
