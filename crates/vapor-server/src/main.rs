@@ -77,9 +77,10 @@ async fn serve(config: Config) -> std::io::Result<()> {
 /// second by default, but only when a later allocation or free somewhere gets round to checking.
 /// A server that goes quiet after a burst would keep its peak for good. This thread is what gets
 /// round to it on an idle server, so memory goes back within the delay and a tick of it being
-/// freed. Memory freed more recently than that is left alone, so an upload that replaces a value
-/// reuses the old value's pages, as it would without the thread; purging every chunk as it's
-/// freed (`MIMALLOC_PURGE_DELAY=0`) made such uploads two to six times slower.
+/// freed. It purges no more often than mimalloc does by itself on a busy server, at most once a
+/// delay, so an upload that replaces a value still mostly reuses the old value's pages; purging
+/// every chunk as it's freed (`MIMALLOC_PURGE_DELAY=0`) made such uploads two to six times
+/// slower.
 ///
 /// The thread changes none of mimalloc's settings, so an operator's `MIMALLOC_*` variables still
 /// apply. With a delay of 0 or -1 nothing is ever waiting to be purged, and each tick is a few
@@ -99,8 +100,8 @@ fn give_memory_back() {
     }
 }
 
-/// Has mimalloc purge whatever has waited out its purge delay, in every arena, whichever thread
-/// freed it.
+/// Has mimalloc purge every arena whose purge delay has passed, whichever threads freed what's in
+/// it.
 #[allow(unsafe_code)]
 fn purge_expired() {
     // Why not safely: the `mimalloc` crate wraps neither call, and nothing else makes mimalloc

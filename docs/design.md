@@ -508,7 +508,9 @@ store's `Memory`: uploads, values, and the keys themselves.
 A timer task ticks `hz` times a second and calls `Store::sweep_expired` on each tick. The sweep
 runs on a blocking thread (`spawn_blocking`), not on the threads that serve connections, because
 it frees what it removes and that may be gigabytes. The timer waits for a sweep before it starts
-the next, so one that outlasts a tick makes the next late and never doubles up.
+the next, so one that outlasts a tick makes the next late and never doubles up. Giving what's
+freed back to the system isn't the timer's job: the binary has a thread of its own for that (see
+"Giving memory back" under [Memory limit](#memory-limit)).
 
 ### Reading a command
 
@@ -909,26 +911,61 @@ each tick while the store is over its limit, as Redis's does, so a store over it
 back under without waiting for the next write.
 
 **Giving memory back.** Freeing a chunk has to lower the process's resident memory, not just
-vapor's counter. The binary uses mimalloc (v3, as the `mimalloc` crate bundles it). Measured on
-Linux, mimalloc does give freed chunks back (`MADV_DONTNEED`), but only once its purge delay has
-passed (a second by default), and only when a later allocation or free gets round to it: after a
-burst of 256 one-megabyte blobs was flushed from an idle server, resident memory stayed at its
-peak, 488 MB, for as long as it was watched. With `MIMALLOC_PURGE_DELAY=0` a freed chunk goes back
-at once, so the image sets it (`Dockerfile`). Neither the crate's features nor its build script
-can change the default, and setting it from inside the process would take `unsafe` (and comes
-too late: mimalloc reads its options when it starts), so it's an environment variable, and a
-server started without it says so in its log. The cost is a system call for each freed chunk and
-page faults when the memory is used again, which for megabyte chunks is small next to copying
-the megabyte.
+vapor's counter, and on an idle server as much as on a busy one. The binary uses mimalloc 3.3.2,
+as `libmimalloc-sys` 0.1.49 bundles it. A chunk of a megabyte is larger than mimalloc's largest
+size class (512 KiB), so each gets a span of its own in one of mimalloc's arenas, and freeing it,
+on whichever thread, hands the span straight back to the arena and marks it to be purged: given
+back to the system with `MADV_DONTNEED` on Linux, `MADV_FREE_REUSABLE` on macOS. mimalloc waits
+`purge_delay` (1000 ms) before it purges, so that memory freed and soon needed again isn't given
+back and faulted in again. But it has no timer of its own: the arenas are only looked at when
+some thread allocates a large block, frees a page of its own, or calls `mi_collect`. So a server
+that goes quiet after a burst keeps its peak for good: 355 MB resident after 256 one-megabyte
+blobs were flushed, on Linux, for as long as it was watched.
 
-`tests/it/memory.rs` checks it against the real binary, with the allocator settings it reads from
-the `Dockerfile`: 256 blobs of a megabyte written, then expired, deleted, flushed, or evicted under
-a 64 MB limit, and resident memory must come back to within 32 MB of where it started. Measured
-on Linux (a debug build, as the tests run it), it went from 21 MB to a peak of 294 MB and back to 32 MB after expiring, 30 MB after
-deleting, 20 MB after flushing, and stayed at 85 MB while evicting under the 64 MB limit. With
-mimalloc's default delay the same test fails. It needs `/proc`, so elsewhere it says it's skipped;
-on macOS mimalloc gives memory back with `MADV_FREE_REUSABLE`, which the resident count there
-doesn't show until the system takes the pages.
+So the binary (`main.rs`) starts a thread, `vapor-purge`, that calls `mi_collect(false)` every
+100 ms. mimalloc keeps one deadline per arena, set by the first span freed in it since it was last
+purged, and when that passes it purges every span freed in the arena since. So the call purges
+each arena that's due, whichever threads freed its spans: what mimalloc does by itself on a busy
+server, at most once a delay, and an upload that replaces a value has reused most of the spans
+the old one freed by then rather than faulting in new ones. Freed memory goes back within the
+delay and a tick of being freed, about 1.1 seconds, whether the server is busy or idle. The price
+is that a process freeing memory fast holds some of the last second's worth that hasn't been
+reused yet: while a gigabyte or two of blobs went through a 64 MB limit at 3 GB/s on Linux,
+evicting as it went, the process's resident memory stood at 140 to 195 MB, and no higher however
+long it went on (with no delay, 95 to 100 MB, but the writes took 3.5 times as long). A call with nothing due takes about 5 µs; one that purges takes the
+`madvise` calls, 2 to 9 ms for 256 MiB on Linux. Neither stops any other thread: a span being
+purged is just not there for an allocation to take for those milliseconds, and if another thread
+is purging at the time, mimalloc lets this call skip. The thread is the binary's, not the
+server's: the library doesn't know which allocator its program uses, and the server's timer
+gains no work, so a sweep never waits on a purge. It calls `mi_thread_init` before each
+collection, because `mi_collect` does nothing on a thread mimalloc hasn't set up, which it does
+at a thread's first allocation, and this thread may never allocate. Both calls are `unsafe` (the
+one `unsafe` block in vapor, with why in its comment): the `mimalloc` crate wraps neither, and
+the only safe way to make mimalloc look at its arenas, allocating a large block, works through its
+internals and can take the very span that's waiting to be purged.
+
+The thread changes none of mimalloc's settings, so its environment variables still apply:
+`MIMALLOC_PURGE_DELAY=0` purges each chunk as it's freed, and a delay in milliseconds sets how
+long it waits. The image used to set it to 0. That gave memory back at once, but made uploads that
+replace megabyte values two to six times slower, every replaced chunk being given back and
+faulted in again; [benchmarks.md](benchmarks.md#what-giving-memory-back-costs) has the numbers
+for each way that was tried.
+
+`tests/it/memory.rs` checks it against the real binary, started with no `MIMALLOC_*` variable at
+all. 256 blobs of a megabyte are written, then expired, deleted or flushed, and resident memory
+must come back to within 32 MB of where it started, within 5 seconds, with no command sent to the
+server while it's watched (the blobs that expire are removed by the sweep half a second after
+they're written, with the server hearing nothing from anyone). Then a gigabyte of them is written
+through a 64 MB limit, evicting as it goes, and resident memory must stay within 128 MB of where
+it started plus the limit: what eviction frees waits out the purge delay too, and the writes don't reuse all of it in
+the meantime. Measured on Linux (a debug build, as the tests run it), it went from 32 to 41 MB at
+the start to peaks of 330 to 385 MB, and back to 35 to 66 MB in 0.8 to 1 second each time, and
+stood at 181 to 193 MB while evicting. With mimalloc's defaults and no thread it fails: memory
+stays at its peak. On macOS it measures the process's footprint (`footprint`), since the resident
+count there goes on counting pages given back with `MADV_FREE_REUSABLE` until the system takes
+them, and allows 128 MB rather than 32: what a process keeps there after the same burst varied
+from 10 to 75 MB from one run to the next, with a delay of 0 as much as without. Measured, it came
+back from about 350 MB to 20 to 53 MB in under a second each time.
 
 Replacing a value needs room for the new one while the old one still exists. That's by design:
 the old value stays readable until the new one is complete.
@@ -1307,8 +1344,9 @@ a pull request, and a release all use one recipe.
   from the build context instead, and nothing is compiled: that's how the release job assembles
   the image from the binaries it already built and checked.
 - The **final** stage is `scratch` plus the binary at `/usr/local/bin/vapor`, its entrypoint. It
-  runs as user `65532`, sets `VAPOR_BIND=0.0.0.0` and `MIMALLOC_PURGE_DELAY=0` (see "Giving memory
-  back" under [Memory limit](#memory-limit)), exposes 6379, and carries the OCI labels
+  runs as user `65532`, sets `VAPOR_BIND=0.0.0.0` and nothing for the allocator (the binary
+  gives memory back by itself: see "Giving memory back" under [Memory limit](#memory-limit)),
+  exposes 6379, and carries the OCI labels
   (`source`, which links the package to the repository on GHCR, `version` and `revision`
   included).
 - `VAPOR_VERSION` is the version the binary reports; unset or empty, it reports 0.0.0.
