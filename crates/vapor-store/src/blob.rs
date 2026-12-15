@@ -562,6 +562,14 @@ pub struct Displaced {
     chunks: Vec<Arc<Chunk>>,
 }
 
+impl Displaced {
+    /// Whether nothing was replaced, so that dropping this frees nothing. Most writes into a
+    /// value end that way.
+    pub fn is_empty(&self) -> bool {
+        self.whole.is_none() && self.chunks.is_empty()
+    }
+}
+
 impl fmt::Debug for Displaced {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let whole = self

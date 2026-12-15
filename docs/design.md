@@ -214,8 +214,9 @@ Chunk   { bytes, with capacity <= chunk_size }   uncounted from Memory when drop
   real chunks and count against the limit. They're allocated in the call, so a command doesn't
   ask for a large gap while it holds a lock (see [Memory limit](#memory-limit)).
 - **`write_blob_at` hands back what it replaced**, as a `Displaced`. Freeing chunks is work in
-  proportion to their size, which rule 2 keeps out from under locks, so a command holds on to it
-  until its guard is gone. The other operations free a chunk or two at most.
+  proportion to their size, which rule 2 keeps out from under locks, so a command gives it to
+  `Guard::defer`, which drops it once the guard's locks are released. The other operations free
+  a chunk or two at most.
 - **The list of pieces is the one thing that grows with a value**, at 16 bytes a chunk. Unsharing
   a blob copies it and bumps a reference count per chunk, and a splice moves it. That's a few
   microseconds per gigabyte of value at the default chunk size, and the only cost under a lock
@@ -247,7 +248,7 @@ frees its chunks and gives back the rest of the reservation.
 `Memory` is one counter and one limit per store. Counted in it:
 
 - every chunk, by capacity, from allocation until its last reference is dropped;
-- every key, and a fixed estimate of the bookkeeping per key;
+- every key, and a fixed estimate of the bookkeeping per key (288 bytes);
 - reservations for values still arriving.
 
 A chunk counts itself when it's allocated and uncounts itself when it's dropped, so the counter
@@ -260,8 +261,10 @@ A chunk shared between values counts once. A value that's deleted while a client
 stays counted for as long as that download still holds it, because the memory really is still in
 use.
 
-Not counted: what a value takes besides its chunks. That's 48 bytes a value and 64 bytes a chunk
-(the list entry and the chunk's header), which the per-key estimate should allow for.
+Not counted on its own: what a value takes besides its chunks. That's 48 bytes a value and 64
+bytes a chunk (the list entry and the chunk's header). The per-key estimate allows for the value
+and its first chunk, along with the key's entry in its shard's tables and in the deadline index.
+Further chunks go uncounted, at 64 bytes for every chunk size of data.
 
 `chunk_size` lives in `Memory` so tests can make it tiny (16 bytes, say) and push small values
 across chunk boundaries. Property tests for `Blob` do exactly that, against a `Vec<u8>` model.
@@ -269,36 +272,86 @@ across chunk boundaries. Property tests for `Blob` do exactly that, against a `V
 ## Keyspace (`vapor-store`)
 
 ```
-Store   { dbs: [Db; databases], memory, clock, gate, policy, stats }
-Db      { shards: [Mutex<Shard>; N] }                N is a power of two
-Shard   { entries: key -> Entry, deadlines: ordered set of (expires_at, key) }
+Store   { dbs: [Db; databases], memory, clock, gate, policy }
+Db      { shards: [Slot; N] }                        N is a power of two
+Slot    { shard: Mutex<Shard>, counts }              counts are read without the lock
+Shard   { entries: key -> Entry, deadlines: ordered set of (expires_at, key), watched }
 Entry   { value: Value, expires_at: Option<u64>, last_used }
 ```
 
 - **Sharding.** A key's shard comes from the top bits of its 64-bit hash, under a seed chosen at
   startup. Each shard has its own mutex. The mutex is held for a few pointer operations at a
-  time, so a plain mutex beats a read-write lock here: a read updates `last_used` anyway.
+  time, so a plain mutex beats a read-write lock here: a read updates `last_used` anyway. A
+  database gets sixteen shards a core unless told otherwise, between 16 and 1024. A key's bytes
+  are hashed once to lock its shard and once by each accessor; the tables inside a shard reuse
+  that hash rather than hash the key again.
 - **Guards.** `Db::lock(keys)` locks the shards of those keys in index order and returns a
   `Guard`. Everything a command does through one guard is atomic, which is how `MSET`, `RENAME`
   and `COPY` are atomic. Locking in a fixed order is why two multi-key commands can't deadlock.
-  A command takes one guard at a time and never calls `Store::reserve` or `ensure_memory` while
-  holding one, since those lock shards to make room.
-- **Deferred frees.** A guard keeps every value it removes or replaces and drops them after it
-  has released its locks (rule 2). What `Blob::write_blob_at` replaces inside a value comes back
-  to the command as a `Displaced`, which it likewise drops after its guard.
-- **The time.** A guard reads the clock once when it's made. Every decision about expiry within
-  one command uses that one reading.
+  A guard asked for a key in a shard it didn't lock panics: a command names every key it will
+  touch. A thread holds one guard at a time, and while it holds one it calls nothing else that
+  locks shards: not `Store::reserve`, `ensure_memory` or `sweep_expired`, not `Db::scan`,
+  `random_key` or `flush`, and it doesn't drop a `Watcher`. Debug builds panic on any of those,
+  where a release build could deadlock.
+- **What a guard does to a key.**
+
+  | Accessor | Marks the key used | Counts a hit or miss | A change, for `WATCH` |
+  |---|---|---|---|
+  | `get` | yes | yes | no |
+  | `peek` | no | yes | no |
+  | `inspect` | no | no | no |
+  | `get_mut` | yes | no | from the first `EntryMut::value_mut` |
+  | `set` | yes | no | yes |
+  | `remove`, `take` | | no | if the key existed |
+  | `set_expiry` | yes | no | if the key existed, unless there was no expiry to clear |
+
+  The three lookups that change nothing are the three Redis has. `get` is what `GET`, `STRLEN`,
+  `GETRANGE`, `MGET` and `TOUCH` do, and the read half of `SET ... GET`, `GETSET`, `GETDEL`,
+  `GETEX` and `COPY`. `peek` is what `TTL`, `TYPE`, `EXISTS` and `OBJECT` do. `inspect` is what
+  `MEMORY USAGE` does. Whatever a command that writes looks at, it looks at as `get_mut` does:
+  the key is used, and it's neither a hit nor a miss (`SET ... NX`, `RENAMENX`, `EXPIRE`,
+  `APPEND`, `INCR`).
+
+  `get_mut` splits looking from changing, as Redis splits `lookupKeyWrite` from
+  `signalModifiedKey`: a command that looks at a value and decides against changing it (`INCR`
+  on something that isn't a number) reads it with `EntryMut::value` and has modified nothing.
+  `EntryRef` carries the key's deadline, how long it has been idle (`OBJECT IDLETIME`) and what's
+  counted for it (`MEMORY USAGE`).
+- **Deferred frees.** A guard keeps every key and value it removes or replaces and drops them
+  after it has released its locks (rule 2). Anything else a command ends up holding whose drop
+  may be large goes to `Guard::defer`, which drops it at the same moment: the `Displaced` that
+  `Blob::write_blob_at` returns above all, and a value the command took out and has no use for.
+  On a thread that holds the gate, all of that waits for the gate to be released as well (see
+  [The gate](#the-gate)).
+- **The time.** A guard reads the clock once when it's made, with its locks held. Every decision
+  about expiry within one command uses that one reading, `Guard::now_ms`.
+- **Counts without locking.** Each shard keeps how many keys it holds, how many of them expire
+  and when the first is due, where they can be read without its lock. `Db::len` and
+  `Db::expires_len` add them up. They're kept per shard, written only under the shard's lock,
+  because a counter per database would be one cache line every writer fights over. The counters
+  for `INFO` (`Store::stats`) are kept the same way.
+- **What's counted.** A key counts its bytes plus 288 for its bookkeeping, when it's added and
+  until it's removed (see [Memory accounting](#memory-accounting)). A shard's tables halve when
+  they're three quarters empty, so the bookkeeping of keys that have gone goes too.
+
+Two things under a shard's lock take time in proportion to the keys in the shard, neither to the
+size of any value: a step of `SCAN`, and the growth or shrinking of the shard's tables, which
+happens once per doubling or halving of its keys. More shards make both smaller.
 
 ### Expiry
 
 Times are milliseconds since the Unix epoch on the wall clock, as in Redis: clients set and read
-absolute deadlines. `Clock` exists so tests use a `ManualClock` and never sleep.
+absolute deadlines. `Clock` exists so tests use a `ManualClock` and never sleep. A key is there
+through the millisecond of its deadline and gone from the next (`now > deadline`), which is
+Redis's rule.
 
 - **Lazily.** Every `Guard` accessor first removes the key if its time has come. No command ever
-  sees an expired key.
+  sees an expired key, and neither does `scan` or `random_key`, which remove the ones they meet.
 - **By a sweep.** Each shard keeps its keys with an expiry in deadline order. `sweep_expired`
-  removes every key that's due, a bounded batch per lock so no lock is held long, and frees the
-  values outside the lock. The server runs it `hz` times a second (10 by default).
+  removes every key that's due, sixteen per lock so no lock is held long, and frees each batch
+  with the lock released. The server runs it `hz` times a second (10 by default). It reads the
+  clock once, and reads each shard's next deadline without locking, so a sweep with nothing to
+  do costs one load per shard.
 
 Redis samples random keys instead, so an expired key can outlive its deadline until it's sampled.
 vapor removes them in order because an expired blob may be gigabytes. After a sweep, nothing that
@@ -306,7 +359,12 @@ was due at its start remains.
 
 What keeps or clears an expiry is Redis's rule, and belongs to the command: `SET` clears it unless
 given `KEEPTTL`; changing a value in place (`APPEND`, `SETRANGE`, `INCR`) keeps it; `RENAME` and
-`COPY` carry it over; `PERSIST` clears it.
+`COPY` carry it over; `PERSIST` clears it. The store's part:
+
+- `Guard::set` takes an `Expiry`: `Clear`, `Keep` or `At(time)`. With a time already past, the
+  key is set and expires at once, as `SET ... PXAT` with a past time does in Redis.
+- `Guard::set_expiry` with a time that has come (`time <= now`) removes the key, as `EXPIRE` does
+  in Redis, and counts it as deleted rather than expired.
 
 ### Scanning
 
@@ -314,25 +372,89 @@ given `KEEPTTL`; changing a value in place (`APPEND`, `SETRANGE`, `INCR`) keeps 
 next hash to look at; 0 starts a scan and 0 comes back when it's done. Keys with equal hashes are
 returned together. A key's hash never changes, so a key that's present for a whole scan is
 returned exactly once, however much the database changes meanwhile. That's a stronger promise
-than Redis's, which allows duplicates. One step costs time in proportion to its shard's size.
+than Redis's, which allows duplicates.
+
+As in Redis, `count` bounds the work of a step, not what it returns: a step looks at about
+`count` keys and returns those the filter (`MATCH`, `TYPE`) accepts, which may be none. A `count`
+no smaller than the database walks it all in one step, which is how `KEYS` is done. A step locks
+one shard at a time, and takes time in proportion to that shard's size whatever `count` is: the
+shard's keys are in no order, so finding the next few by hash is a pass over all of them.
 
 `random_key` and eviction need a random entry in O(1), which is why a shard's entries are an
-`indexmap` rather than a plain hash map.
+`indexmap` rather than a plain hash map. `random_key` picks a number below the count of all keys
+and finds whose shard it falls in, from the counts kept per shard, so every key is as likely as
+any other however unevenly they're spread.
+
+`Db::flush` locks every shard, swaps each shard's tables for empty ones, and unlocks: the keys
+leave all at once. They're uncounted and freed afterwards, with no lock held.
+`Store::flush_all` does that to each database in turn.
 
 ### The gate
 
-`Store::shared()` is held by every command while it runs, and by a sweep. `Store::exclusive()` is
-held by `EXEC` for the length of its transaction. That's the whole of how transactions are
-atomic: nothing else runs while one does. Commands are short (rule 2), so the wait is too.
+`Store::shared()` is held by every command while it runs, and by a sweep for each batch.
+`Store::exclusive()` is held by `EXEC` for the length of its transaction. That's the whole of how
+transactions are atomic: nothing else runs while one does. Commands are short (rule 2), so the
+wait is too.
 
-The gate is one read-write lock. If it ever shows up in a profile, stripe it per thread; nothing
-outside the store would change.
+- **A thread that holds the gate gets a shared one for nothing.** So a transaction runs its
+  commands the way they're run outside one, and a command can call `Store::reserve` (which may
+  sweep) with the gate held. The exclusive gate can't be taken by a thread that holds the gate
+  already: that panics rather than wait for itself.
+- **Time stands still under the exclusive gate**, as it does for a transaction in Redis:
+  `Store::now_ms` and every guard work with the time the gate was taken at, so a key can't expire
+  between two commands of a transaction.
+- **What guards remove under a gate is freed when the gate is released.** Freeing under the
+  exclusive gate would be time nothing else runs. Freeing under the shared gate would be time a
+  transaction waits to start, and the lock is fair, so commands arriving behind a waiting
+  transaction would wait with it. The exception is a sweep, which frees each batch as it goes
+  even when its caller holds the gate: that caller is `reserve` or `ensure_memory`, and needs
+  the room now.
+
+Gates and guards aren't `Send`, so what a thread holds is a fact about the thread, and the store
+keeps it in a thread-local.
+
+The gate is a read-write lock in stripes, two for every core. A command takes one stripe shared:
+its thread's, which threads are given in turn as they first take a gate. A transaction takes
+every stripe exclusively, in order. So commands on different threads don't write to the same
+lock, which is what one lock for all of them came to: sixteen threads of lookups got through an
+eighth of what one thread does alone, where in stripes they get through two and a half times as
+much. A transaction pays for it by taking a few dozen locks, which is microseconds.
 
 ### Watched keys
 
-`WATCH` needs to know whether a key was modified between `WATCH` and `EXEC`. Every path in the
-store that changes, removes or expires a key goes through one internal function, so that the
-transactions pull request can hook it without touching each path.
+`WATCH` needs to know whether a key was modified between `WATCH` and `EXEC`. The store's half:
+
+```rust
+let mut watcher = store.watcher();           // one per connection, per WATCH..EXEC
+db.lock(&[key]).watch(key, &mut watcher);    // WATCH key (the key needn't exist)
+watcher.is_dirty()                           // asked by EXEC, under the exclusive gate
+drop(watcher);                               // UNWATCH, EXEC, DISCARD, or the connection closing
+```
+
+A watcher becomes dirty, for good, when any of these happens to a key it watches:
+
+- `Guard::set` on the key, whether or not it existed, whatever the value.
+- `EntryMut::value_mut` on its entry, whether or not the caller then changes the value.
+- `Guard::remove` or `Guard::take`, when the key existed.
+- `Guard::set_expiry`, when the key existed: with a time, always; with none, only when there was
+  an expiry to clear.
+- The key expiring. The watcher is dirty from the moment the deadline the key had when it was
+  watched has passed, removed or not (Redis checks the same at `EXEC`), and removing it, lazily
+  or by a sweep, is a change like any other removal.
+- The key being evicted.
+- `Db::flush` or `Store::flush_all`, when the key existed.
+
+Nothing else does: not a read, not `get` marking the key used, not removing, expiring or flushing
+a key that doesn't exist. A key that had expired when it was watched doesn't exist: watching
+removes it first, and that isn't a change the watcher sees. A watcher that's already dirty isn't
+registered for further keys, as in Redis.
+
+Every one of those paths reports the change through one function (`WatchTable::notify`), called
+with the key's shard locked. In a shard where nothing is watched it's one check of whether the
+shard's table of watched keys is empty. Where something is, it's one lookup in that table, by the
+hash the key already has. Telling a key's watchers takes them out of the table, and dropping a
+watcher takes out whatever of its registrations is left, so the table holds only keys that
+someone still waits on.
 
 ## Server (`vapor-server`)
 
@@ -476,9 +598,10 @@ and exits. There's nothing to save.
   this asks "are we over the limit now", so small writes can pass it by a little.
 
 A handler that can grow a value by much more than its arguments (`SETRANGE` with a far offset)
-reserves the growth itself before taking its guard. It builds the zeros there too, with a
-`BlobWriter` on that reservation, and under the guard only appends them: `Blob::write_at`
-allocates whatever gap it's asked to fill, which isn't work to do under a lock.
+reserves the growth itself before taking its guard: with the gate held is fine, with a guard
+held isn't, since making room locks shards. It builds the zeros there too, with a `BlobWriter`
+on that reservation, and under the guard only appends them: `Blob::write_at` allocates whatever
+gap it's asked to fill, which isn't work to do under a lock.
 
 When either check finds no room, the store makes room in this order:
 
@@ -692,9 +815,11 @@ What each one delivers:
    shared chunks count once, that a reader keeps its bytes while the blob changes, and that each
    operation copies no more than the type promises (count copied bytes in test builds).
 4. **Keyspace.** `Store`, `Db`, `Guard`, expiry both ways, `scan`, `random_key`, `flush`, the
-   gate, stats, and the single hook for modified keys. `reserve` and `ensure_memory` only check
-   the limit here; making room comes in 8. Property tests against a model on a `ManualClock`, a
-   threaded stress test of multi-key guards, and a test of the scan guarantee under churn.
+   gate, stats, and the store's half of `WATCH`: `Watcher`, told of every change through one
+   function. `reserve` and `ensure_memory` drop expired keys when there's no room and otherwise
+   only check the limit here; evicting comes in 8. Property tests against a model on a
+   `ManualClock`, a threaded stress test of multi-key guards, and a test of the scan guarantee
+   under churn.
 5. **Server.** Configuration, the accept loop, the connection loop with both streaming paths, the
    command table and registry (with an empty module per family still to come), the connection and
    server commands, the sweep timer, shutdown, mimalloc, logging. The integration and
