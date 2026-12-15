@@ -3,7 +3,7 @@
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -25,6 +25,19 @@ fn any_number_of_threads_hold_the_shared_gate_at_once() {
     });
 }
 
+/// Waits until `ready` says so, and says whether it did: not for more than a minute, so that a
+/// test waiting for threads that have died ends, and can say what happened.
+fn wait_until(ready: impl Fn() -> bool) -> bool {
+    let started = Instant::now();
+    while !ready() {
+        if started.elapsed() > Duration::from_secs(60) {
+            return false;
+        }
+        thread::yield_now();
+    }
+    true
+}
+
 #[test]
 fn the_exclusive_gate_shuts_out_every_thread_whichever_stripe_it_takes() {
     let (store, _clock) = store(4);
@@ -32,15 +45,21 @@ fn the_exclusive_gate_shuts_out_every_thread_whichever_stripe_it_takes() {
     let threads = 3 * store.gate_stripes();
     let inside = AtomicUsize::new(0);
     let got_in = AtomicUsize::new(0);
+    let started = AtomicUsize::new(0);
     let done = AtomicBool::new(false);
     let mut seen_inside = 0;
+    let mut rounds = 0;
     thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
+                let mut first = true;
                 while !done.load(Ordering::Relaxed) {
                     let gate = store.shared();
                     inside.fetch_add(1, Ordering::SeqCst);
                     got_in.fetch_add(1, Ordering::Relaxed);
+                    if std::mem::take(&mut first) {
+                        started.fetch_add(1, Ordering::Relaxed);
+                    }
                     thread::yield_now();
                     inside.fetch_sub(1, Ordering::SeqCst);
                     drop(gate);
@@ -49,19 +68,30 @@ fn the_exclusive_gate_shuts_out_every_thread_whichever_stripe_it_takes() {
         }
         // Nothing in here panics: a thread left waiting for `done` would turn a failure into
         // a test that never ends.
-        for _ in 0..100 {
+        //
+        // Shutting threads out shows nothing unless they're there to be shut out. So the first
+        // round waits until every thread has been in, which is when every stripe has threads
+        // going in and out of it, and each round after waits until some thread has been in
+        // since the last. On a busy machine a hundred rounds could otherwise be over before
+        // the first thread had run.
+        let mut going = wait_until(|| started.load(Ordering::Relaxed) == threads);
+        while going && rounds < 100 {
             let gate = store.exclusive();
+            // It stays what it is for as long as the gate is held: that's the point.
+            let before = got_in.load(Ordering::Relaxed);
             for _ in 0..10 {
                 seen_inside += inside.load(Ordering::SeqCst);
                 std::hint::spin_loop();
             }
             drop(gate);
-            thread::yield_now();
+            rounds += 1;
+            going = wait_until(|| got_in.load(Ordering::Relaxed) > before);
         }
         done.store(true, Ordering::Relaxed);
     });
     assert_eq!(seen_inside, 0, "a command ran during a transaction");
-    assert!(got_in.load(Ordering::Relaxed) > 0);
+    assert_eq!(rounds, 100, "the threads stopped getting in");
+    assert!(got_in.load(Ordering::Relaxed) >= threads + rounds);
 }
 
 #[test]

@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::io::IoSlice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use bytes::Buf;
 use proptest::prelude::*;
@@ -1527,14 +1528,18 @@ fn downloads_are_snapshots_while_the_value_changes() {
     let memory = Memory::new(0, 16);
     let value = Mutex::new(Blob::from_slice(&memory, &[0; 100]));
     let done = AtomicBool::new(false);
+    // How many downloads have begun.
+    let begun = AtomicU64::new(0);
 
     thread::scope(|scope| {
         let downloads: Vec<_> = (0..DOWNLOADS)
             .map(|_| {
                 scope.spawn(|| {
                     let mut versions = 0_u32;
-                    while !done.load(Ordering::Relaxed) {
+                    // Once at least, however soon the writer is done.
+                    loop {
                         let mut reader = value.lock().unwrap().range(0, u64::MAX);
+                        begun.fetch_add(1, Ordering::Relaxed);
                         let version = (reader.remaining() - 100) as u8;
                         while reader.has_remaining() {
                             let chunk = reader.chunk();
@@ -1548,13 +1553,28 @@ fn downloads_are_snapshots_while_the_value_changes() {
                             thread::yield_now();
                         }
                         versions += 1;
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
                     versions
                 })
             })
             .collect();
 
+        let started = Instant::now();
         for version in 1..=VERSIONS {
+            // Not until a download has begun on the version before: it's then partway through
+            // that one, a few bytes at a time, while this one is written. On a busy machine
+            // every version could otherwise be written before a download had run, and a value
+            // that only changes between downloads shows nothing. It doesn't wait for ever: if
+            // the downloads have failed, the test should end and say so.
+            let before = begun.load(Ordering::Relaxed);
+            while begun.load(Ordering::Relaxed) == before
+                && started.elapsed() < Duration::from_secs(60)
+            {
+                thread::yield_now();
+            }
             let len = 100 + version as usize;
             let middle = Blob::from_slice(&memory, &[version; 50]);
             let mut blob = value.lock().unwrap();
