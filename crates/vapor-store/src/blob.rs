@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::Memory;
 use crate::chunk::Chunk;
+use crate::memory::Handle;
 
 mod reader;
 #[cfg(test)]
@@ -53,7 +54,7 @@ struct Inner {
     /// The chunks in order. None is empty. Any two neighbours hold more than one chunk size
     /// between them, and none but the last has spare capacity.
     pieces: Vec<Piece>,
-    memory: Arc<Memory>,
+    memory: Handle,
 }
 
 /// One chunk of a value, and where it ends.
@@ -123,7 +124,7 @@ impl Blob {
         Blob {
             inner: Arc::new(Inner {
                 pieces,
-                memory: Arc::clone(memory),
+                memory: Handle::new(memory),
             }),
         }
     }

@@ -171,10 +171,13 @@ fn pairs_of_guards_do_not_deadlock_and_move_things_atomically() {
                     assert!(found.count() <= 1);
                 }
             });
-            for mover in movers {
-                mover.join().unwrap();
-            }
+            // The watchers are let go before a mover that failed is heard of, or they'd watch
+            // for ever and the failure would be a test that hangs.
+            let movers: Vec<_> = movers.into_iter().map(|mover| mover.join()).collect();
             done.store(true, Ordering::Relaxed);
+            for mover in movers {
+                mover.unwrap();
+            }
         });
         let tokens: usize = (0..2)
             .map(|db| {

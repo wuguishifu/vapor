@@ -17,6 +17,9 @@ parking_lot.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The allocator the server uses, for the `scaling` example: it measures the store as the server
+# runs it.
+mimalloc.workspace = true
 proptest.workspace = true
 
 [lints]

@@ -16,6 +16,7 @@ mod chunk;
 mod clock;
 mod memory;
 mod store;
+mod threads;
 
 pub use blob::{Blob, BlobReader, BlobWriter, Displaced};
 pub use clock::{Clock, ManualClock, SystemClock};

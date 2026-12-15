@@ -489,24 +489,27 @@ An earlier measurement, on macOS, before any of this (`MIMALLOC_PURGE_DELAY` at 
 ## Where the time goes
 
 Four findings, each with the experiment behind it and a proposed fix, in order of what they're
-worth. None of the fixes is in this change: they're for follow-ups to decide on. The experiments
-were run on throwaway copies of the code at commit `8a6c839`; the code they changed is the same on
-main now.
+worth. The experiments were run on throwaway copies of the code at commit `8a6c839`. The first
+and the third have since been fixed, and say what was done. The second is for a follow-up to
+decide on, and the code it would change is the same on main now.
 
-### 1. Writes stop scaling: two shared atomics per chunk
+### 1. Writes stopped scaling: two shared atomics per chunk
+
+This one is fixed. What was found comes first, as it was written then, and after it what was
+done and what that was worth.
 
 **What was seen.** In-process, with threads calling the store directly the way handlers do
 (under the gate, through a guard, 100,000 keys, 64-byte values, mimalloc), one `SET` to three
-`GET`s scales to about 10 million operations a second at four threads and then gets slower. `SET`
-alone is worse: more threads make it slower from four on. `GET` alone scales to 31 million at 12
-threads, so the shard locks, the gate and the hash tables aren't what stops writes.
+`GET`s scaled to about 10 million operations a second at four threads and then got slower. `SET`
+alone was worse: more threads made it slower from four on. `GET` alone scaled to 31 million at 12
+threads, so the shard locks, the gate and the hash tables weren't what stopped writes.
 
-**Why.** A `SET` of a small value makes a `Blob`, whose `Inner` holds an `Arc<Memory>`, and a
-`Chunk`, which holds another; each counts itself with `Memory::count`. Replacing the old value
-drops one of each, with `Memory::uncount`. That's two increments and two decrements of the
+**Why.** A `SET` of a small value made a `Blob`, whose `Inner` held an `Arc<Memory>`, and a
+`Chunk`, which held another; each counted itself with `Memory::count`. Replacing the old value
+dropped one of each, with `Memory::uncount`. That's two increments and two decrements of the
 `Arc`'s reference count, one `fetch_add` and one `fetch_sub` of `used`, and, since the reference
-count and `used` sit in the same allocation, all six atomic operations land on one cache line that
-every writing core takes turns owning. A profile (`sample`, 12 threads) has `Arc::drop_slow`
+count and `used` sat in the same allocation, all six atomic operations landed on one cache line
+that every writing core took turns owning. A profile (`sample`, 12 threads) has `Arc::drop_slow`
 (where the decrement and the uncount are inlined) and `Blob::extend` (where the chunk is made and
 counted) as the top two functions of the store.
 
@@ -524,26 +527,179 @@ operations a second (the better of two runs):
 `SET` alone at 1, 4 and 12 threads: 2.3, 3.9 and 2.3 million as it is; 2.5, 6.9 and 15.0 with the
 last column's changes. `GET` alone is the same either way (31 million at 12).
 
-**Proposed fix**, in two steps, each worth about half:
+**What was proposed** was those two changes, each worth about half: hand out `&'static Memory`
+from a `Memory` leaked once per store, so that nothing is reference-counted, and count `used` in
+64 striped counters with reservations on a central one.
 
-1. **Don't reference-count `Memory` per chunk and per blob.** A server has one store, which lives
-   as long as the process, so the store can own its `Memory` for good and hand out
-   `&'static Memory` (`Box::leak` once per `Store`; tests that make many stores leak a few dozen
-   bytes each), or chunks can be uncounted by whatever drops them, which always knows the store.
-   Either way a chunk no longer touches a shared line when it's made or dropped.
-2. **Stripe `used`.** Count into one of 64 counters on their own cache lines, picked by thread,
-   and add them up to read it. Reading `used` (`INFO`, the limit checks) gets slower, by 64 loads,
-   which is nothing next to a write. `try_reserve` needs check-and-count as one step against the
-   limit; it can keep doing that on a central counter for reservations while ordinary counting goes
-   to the stripes, so the limit is checked against a total that's exact for reservations and at
-   most a few in-flight small writes behind otherwise, which is what `ensure_memory` already
-   allows ("small writes can pass it by a little"). Rule 4 still holds: every count is matched by
-   an uncount, just on another stripe.
+**What was done** is both, neither quite that way
+([How the count is kept](design.md#how-the-count-is-kept) in the design doc has the whole of it):
 
-A smaller one, not measured with a fix: `SystemClock::now_ms` (`mach_absolute_time`, read once
-per guard) is 12% of the samples at the top of the stack in the same profile. Redis reads the
-clock once per command too, but caches it per event loop iteration; a clock read once per
-connection read, or a coarse clock, might be worth measuring.
+- **`used` is counted in stripes**, two for every core (32 on this machine), each on cache lines
+  of its own and picked by thread. One shared total holds every reservation, and takes what a
+  stripe has counted once that comes to 64 KiB, or to less under a small limit. Adding the
+  shared total and the stripes up is still exact whenever nothing is being counted, and a
+  reservation is still checked and counted in one step. The check before a write doesn't add
+  them up: it goes by the shared total alone unless the store is within 1/256 of its limit,
+  where the stripes could change the answer.
+- **`Memory` is still reference-counted**, because a value can outlive its store, and a test
+  suite that leaked one per store would leak thousands. A chunk or a value takes its reference
+  from the spares its thread keeps, and leaves it there when it's dropped. A thread that frees
+  about as many values as it makes, which is what one that overwrites keys does, never touches
+  the reference count.
+
+**What it was worth, in-process.** The harness is in the repository now:
+`cargo run --release -p vapor-store --example scaling`. It's the workload above, with the same
+allocator. Before is main at `cb7e828` with the harness added, and after is this change, each
+cell 5 one-second runs of each build in turn, so that the machine's noise fell on both alike. Million operations a second,
+the median with the slowest and the fastest run:
+
+| workload | threads | before | after |
+|---|---|---|---|
+| `SET` | 1 | 2.76 (2.70–2.81) | 2.68 (2.65–2.74) |
+| `SET` | 2 | 4.54 (4.37–4.62) | 5.10 (5.01–5.32) |
+| `SET` | 4 | 5.50 (5.08–5.54) | 9.89 (9.36–9.97) |
+| `SET` | 8 | 2.78 (2.76–2.83) | 11.98 (11.56–12.05) |
+| `SET` | 12 | 2.16 (2.16–2.17) | 15.08 (9.45–15.20) |
+| `GET` | 1 | 3.45 (3.37–3.67) | 3.57 (3.01–3.65) |
+| `GET` | 2 | 6.38 (5.64–6.79) | 6.39 (5.10–6.60) |
+| `GET` | 4 | 22.26 (11.89–23.22) | 22.55 (14.01–22.77) |
+| `GET` | 8 | 27.28 (26.89–27.28) | 27.15 (27.10–27.40) |
+| `GET` | 12 | 32.97 (32.79–33.01) | 32.67 (32.52–32.96) |
+| 1 `SET` : 3 `GET` | 1 | 4.54 (4.34–4.73) | 4.30 (4.25–4.48) |
+| 1 `SET` : 3 `GET` | 2 | 8.10 (7.86–8.26) | 8.39 (8.13–8.41) |
+| 1 `SET` : 3 `GET` | 4 | 13.57 (13.29–13.83) | 15.72 (15.54–16.02) |
+| 1 `SET` : 3 `GET` | 8 | 9.88 (9.84–9.90) | 19.94 (19.91–20.01) |
+| 1 `SET` : 3 `GET` | 12 | 8.48 (8.46–8.54) | 24.77 (24.69–24.88) |
+
+`SET` alone had peaked at four threads and fallen to 2.2 million at twelve. It now goes on to 12
+million at eight threads and 15 at twelve, seven times what it was. The mix went from 8.5 to
+24.8 million at twelve threads. `GET` is the same, as it should be: it never counted anything.
+(`GET` on one and two threads came out at about half its usual speed in this pass, for both
+builds alike, as it did in some of the other passes and not in the rest, where it was 7.0 and
+12.5 million for both builds. Which cores macOS gave the threads is the likeliest reason.)
+
+One thread does 3 to 5% fewer `SET`s than before, in every pass. Finding its stripe and its
+spare handles is a little more work than the increments they replace, and a thread alone never
+had to wait for a cache line.
+
+That table is the pass taken when the machine was quietest. Two earlier passes, with other work
+running in bursts, had the same shape and lower peaks for the new build, which uses the cores
+that work was taking: `SET` at twelve threads was 11.3 (10.6 to 12.7) in one and 6.9 (6.5 to
+14.6) in the other, against 2.2 before in both, and the mix at twelve threads 22.0 and 24.8
+against 8.4 and 8.5.
+
+With a limit far away (`--maxmemory 8589934592`), where every write first asks whether the
+store is over it:
+
+| workload | threads | before | after |
+|---|---|---|---|
+| `SET` | 1 | 2.18 (1.47–2.50) | 2.12 (1.29–2.57) |
+| `SET` | 2 | 2.59 (2.50–3.54) | 3.08 (2.88–3.10) |
+| `SET` | 4 | 3.02 (2.96–3.23) | 5.91 (5.41–5.95) |
+| `SET` | 8 | 2.74 (2.71–2.75) | 9.67 (9.60–9.76) |
+| `SET` | 12 | 2.18 (2.17–2.20) | 10.87 (10.75–11.16) |
+| 1 `SET` : 3 `GET` | 1 | 3.07 (3.02–3.88) | 3.05 (3.02–3.80) |
+| 1 `SET` : 3 `GET` | 2 | 7.07 (6.87–7.25) | 7.26 (7.00–7.36) |
+| 1 `SET` : 3 `GET` | 4 | 12.37 (12.10–12.49) | 13.73 (13.45–14.03) |
+| 1 `SET` : 3 `GET` | 8 | 9.69 (9.40–9.85) | 18.62 (17.95–19.50) |
+| 1 `SET` : 3 `GET` | 12 | 8.49 (8.45–8.54) | 24.63 (24.57–24.86) |
+
+At the limit, evicting (`--maxmemory 16777216 --policy allkeys-lru`). This is where the count
+costs most to read: the check before a write has to add the stripes up, and a write that
+evicts reads it a few times more.
+
+| workload | threads | before | after |
+|---|---|---|---|
+| `SET` | 1 | 0.34 (0.33–0.34) | 0.34 (0.32–0.34) |
+| `SET` | 2 | 0.56 (0.56–0.57) | 0.55 (0.55–0.56) |
+| `SET` | 4 | 0.92 (0.92–1.05) | 1.03 (0.96–1.21) |
+| `SET` | 8 | 1.27 (1.26–1.28) | 1.66 (1.63–1.67) |
+| `SET` | 12 | 1.36 (1.34–1.36) | 2.04 (2.03–2.04) |
+| 1 `SET` : 3 `GET` | 1 | 1.22 (1.11–1.22) | 1.16 (1.00–1.20) |
+| 1 `SET` : 3 `GET` | 2 | 2.03 (2.02–2.20) | 2.04 (2.01–2.27) |
+| 1 `SET` : 3 `GET` | 4 | 3.44 (3.43–3.53) | 3.44 (3.43–3.48) |
+| 1 `SET` : 3 `GET` | 8 | 4.64 (4.63–4.66) | 5.70 (5.67–5.72) |
+| 1 `SET` : 3 `GET` | 12 | 4.94 (4.93–4.95) | 6.87 (6.84–6.88) |
+
+Two more, with no limit. In `handoff`, half the threads add keys and the other half remove
+them, so every thread counts what it never uncounts, or the other way round, and no thread has
+a handle to reuse: the case the stripes and the spare handles do least for. `large` writes 4 MiB
+values through a reservation, the way an upload does, in GiB/s:
+
+| workload | threads | before | after |
+|---|---|---|---|
+| `handoff` | 2 | 8.06 (6.96–8.37) | 9.19 (8.45–9.29) |
+| `handoff` | 4 | 8.15 (7.87–8.31) | 15.24 (14.64–15.84) |
+| `handoff` | 8 | 4.49 (4.27–4.63) | 17.32 (16.85–17.96) |
+| `handoff` | 12 | 3.31 (3.25–3.32) | 20.41 (19.82–20.52) |
+| `large` | 1 | 68.6 (68.2–68.7) | 68.6 (68.3–68.7) |
+| `large` | 2 | 87.3 (86.9–88.8) | 87.4 (87.2–89.3) |
+| `large` | 4 | 111.5 (110.5–111.9) | 111.2 (110.5–112.5) |
+| `large` | 8 | 114.3 (114.2–115.2) | 115.0 (114.9–115.1) |
+
+With a limit that's far away nothing changes: the check before a write goes by the shared total,
+and the result is the first table's to within the noise (it was taken under more of it). At
+the limit every write evicts, which costs several microseconds and is most of each row. One
+thread does what it did, 0.34 million `SET`s a second either way, so adding the stripes up
+isn't costing anything that shows, and writes scale further than they did: half as many again
+at twelve threads. `handoff` shows that the stripes
+don't depend on a thread freeing what it allocated. Large values are unchanged: a megabyte
+chunk was never held up by a counter.
+
+**Over the network**, with `vapor-bench small` as in [Small values](#small-values), a release
+build of each, no `MIMALLOC_*` variable set, 10 runs of 5 seconds each against a server
+started fresh for each run, the two builds in turn. Million commands a second: the median
+with the slowest and fastest run, and the best run, which on a machine this busy says more
+about the server than the median does:
+
+| command | conns | pipeline | before | after | best before → after | p50 before → after | p99 before → after |
+|---|---|---|---|---|---|---|---|
+| SET | 64 | 16 | 1.87 (1.22–2.22) | 1.76 (0.55–2.95) | 2.22 → 2.95 | 449 µs → 565 µs | 2.15 ms → 733 µs |
+| SET | 256 | 16 | 2.19 (1.83–2.31) | 2.50 (2.18–3.01) | 2.31 → 3.01 | 1.78 ms → 1.61 ms | 3.82 ms → 1.87 ms |
+| SET | 64 | 64 | 2.22 (2.15–2.26) | 6.72 (2.30–8.70) | 2.26 → 8.70 | 1.80 ms → 586 µs | 3.78 ms → 1.24 ms |
+| SET | 256 | 64 | 2.24 (2.15–2.26) | 6.75 (4.88–8.71) | 2.26 → 8.71 | 7.11 ms → 2.36 ms | 15.6 ms → 4.95 ms |
+| GET | 64 | 16 | 2.26 (1.32–2.96) | 2.49 (1.29–2.98) | 2.96 → 2.98 | 389 µs → 385 µs | 840 µs → 582 µs |
+| GET | 256 | 16 | 2.78 (1.77–3.00) | 2.73 (1.57–3.00) | 3.00 → 3.00 | 1.47 ms → 1.43 ms | 1.68 ms → 1.65 ms |
+| GET | 64 | 64 | 8.01 (2.20–10.27) | 8.14 (6.51–10.25) | 10.27 → 10.25 | 442 µs → 469 µs | 1.47 ms → 983 µs |
+| GET | 256 | 64 | 8.45 (6.44–10.65) | 8.45 (7.31–10.57) | 10.65 → 10.57 | 1.91 ms → 1.90 ms | 3.11 ms → 3.16 ms |
+| 1 SET : 3 GET | 64 | 16 | 2.19 (1.04–2.95) | 2.12 (0.81–2.94) | 2.95 → 2.94 | 393 µs → 367 µs | 852 µs → 913 µs |
+| 1 SET : 3 GET | 256 | 16 | 2.64 (2.37–2.99) | 2.40 (1.33–2.98) | 2.99 → 2.98 | 1.48 ms → 1.70 ms | 1.86 ms → 1.88 ms |
+| 1 SET : 3 GET | 64 | 64 | 6.75 (6.42–8.03) | 6.80 (4.09–9.84) | 8.03 → 9.84 | 590 µs → 602 µs | 1.15 ms → 913 µs |
+| 1 SET : 3 GET | 256 | 64 | 6.94 (6.72–8.06) | 7.85 (5.47–9.93) | 8.06 → 9.93 | 2.26 ms → 2.05 ms | 4.88 ms → 3.75 ms |
+
+Latencies are those of each build's median run. `SET` with 64 commands in flight went from 2.2
+million a second, which it couldn't pass however quiet the machine, to 6.7 at the median and 8.7
+at best: three to four times as many. With 16 in flight every command stops at about 3 million,
+`GET` included, before and after, so that's the load generator and the loopback interface and
+not the store; `SET` was under it and is now at it. `GET` is unchanged, as it should be: it
+never counted anything. The spread is the machine's: test suites and benchmarks of other work
+ran throughout, in bursts, and a build that uses every core it's given shows them where one
+stuck behind a cache line didn't.
+
+**The clock** was measured and left as it is. `SystemClock::now_ms`, which every guard reads
+once, was 12% of the samples at the top of the stack in the profile above.
+
+- **On Linux**, which is what the image runs, a read is 23 to 27 ns through `SystemTime::now()`
+  (aarch64, in Docker on this machine, glibc and musl alike), and stays close to that however
+  many threads read at once: 31 ns with 14. The call under it, `clock_gettime` from the vDSO
+  with no system call, is 19 of those. `CLOCK_REALTIME_COARSE` is 4 ns, and moves once a tick.
+- **On macOS** it's 23 to 26 ns for one thread, and it doesn't stay there. With 8 threads reading
+  back to back it was 26 ns on a quiet machine and 70 to 100 on a busier one, with 10 threads
+  150 to 500, with 12 300 to 700 and with 14 950. The monotonic clock (`Instant::now()`) stayed
+  at about 20 throughout. So the in-process numbers above have the clock in them. With one
+  that costs nothing (`--clock manual`, which is an atomic load) `GET` went from 7.0 to 8.3
+  million a second on one thread, from 23 to 32 on four and from 33 to 44 on twelve, and the mix
+  from 25 to 31 on twelve.
+
+What would be cheaper isn't the same clock. A coarse one, or the time as a ticker thread last
+wrote it down, lets a key be served past its deadline by up to a tick (1 to 4 ms for the
+coarse clock), and every test with a deadline a millisecond away would have to allow for that.
+A monotonic clock anchored to the wall clock would spare macOS what it pays under threads, but
+it sees a change to the wall clock only when it next looks, and on Linux it costs what the wall
+clock does. Calling `clock_gettime` directly would save about 7 ns and need `unsafe`. Over the network, where a
+pipelined `GET`, the cheapest command there is, takes about a microsecond of a core, the read is
+2 to 3% on Linux. So nothing was changed. What it does mean is that the numbers in this
+document, all taken on macOS, are lower for reads than Linux's would be on the same cores.
 
 ### 2. A large transfer delays other clients' commands
 
@@ -645,3 +801,15 @@ Pipelines are kept to depths a client reads as it goes: each connection sends it
 reads every reply before it sends more. It writes `key:0` up to `key:99999`, and keys under
 `bench:` and `blob:`. Point it at a server
 that holds nothing anyone wants.
+
+The in-process numbers in [Where the time goes](#where-the-time-goes) come from an example in the
+store's crate. Its threads call the store the way the server's handlers do, with no sockets or
+protocol in between, so what it shows is the store's own scaling:
+
+```sh
+cargo run --release -p vapor-store --example scaling
+cargo run --release -p vapor-store --example scaling -- --workloads set,mixed --maxmemory 16777216 --policy allkeys-lru
+cargo run --release -p vapor-store --example scaling -- --workloads large,handoff --threads 2,4,8
+```
+
+Its options are at the top of `crates/vapor-store/examples/scaling.rs`.
