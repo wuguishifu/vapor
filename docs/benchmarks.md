@@ -1,0 +1,576 @@
+# Benchmarks
+
+How vapor compares with Redis, how that was measured, and where vapor's time goes.
+
+- [Summary](#summary)
+- [Method](#method)
+- [Small values](#small-values)
+- [Large values](#large-values)
+- [Small commands during large transfers](#small-commands-during-large-transfers)
+- [Small commands during transactions](#small-commands-during-transactions)
+- [Blobs with an expiry](#blobs-with-an-expiry)
+- [What giving memory back costs](#what-giving-memory-back-costs)
+- [Where the time goes](#where-the-time-goes)
+- [Running them yourself](#running-them-yourself)
+
+## Summary
+
+On one 14-core machine, with the load generator on the same machine:
+
+- **Small values, pipelined, many connections:** vapor answers 1.2 to 4.4 times as many commands
+  a second as Redis: about 2.2 million `SET`s, and 3 million `GET`s with 16 in flight per
+  connection or 10 million with 64, where Redis stays between 1.2 and 2.5 million on its one
+  thread.
+- **Small values, one command at a time:** the same for both, about 190,000 a second, which is
+  what macOS's loopback interface allows, not either server.
+- **One connection with a pipeline of 16 or 64:** Redis is faster, by 3 to 25%.
+- **`SET` doesn't scale past about 2.2 million a second** in vapor, however many connections or
+  commands in flight; `GET` does. [Where the time goes](#where-the-time-goes) has why, and a fix
+  that doubled write throughput in-process.
+- **Large values:** vapor uploads 64 MiB and 1 GiB values at 9 to 14 GiB/s and downloads them at
+  9 to 10 GiB/s, Redis at 7 to 8.5 both ways. But vapor uploads 1 MiB values at a third of Redis's
+  speed, mostly because of `MIMALLOC_PURGE_DELAY=0`, which the image sets.
+- **Small commands during large transfers:** with four connections moving 64 MiB values, a
+  `PING` takes 1.1 ms at the median in vapor, what an idle server on the same machine takes at that
+  moment, and 4.2 ms in Redis. With one transfer, both take about 1 ms where the idle server takes
+  0.04 ms, which vapor shouldn't: an experiment brought it to 0.12 ms.
+- **Transactions** of ten `SET`s on other connections cost the probes nothing measurable in either.
+- **Expiring blobs:** both keep up with 200 MiB/s of 4 MiB blobs. vapor holds exactly the blobs
+  that haven't expired, and its memory comes back down with them, to 11 MiB from 2 GiB. Redis holds
+  about 7% more keys than it should, and ends at 262 MiB.
+- **`MIMALLOC_PURGE_DELAY=0` costs** about half the throughput of uploads that replace values of a
+  megabyte or so, and nothing measurable on small values or downloads.
+
+The numbers are noisy: other work was running on the machine throughout.
+
+
+## Method
+
+**The tool.** `vapor-bench` (`crates/vapor-bench`) is a load generator for any server that speaks
+the Redis protocol, so the same run is pointed at vapor and at Redis. It's written on tokio and
+`vapor-resp`, and has five scenarios:
+
+- `small`: connections send `SET`, `GET`, or one `SET` to three `GET`s chosen at random, of
+  64-byte values over 100,000 keys picked at random (all of them given a value first), each
+  connection with a fixed number of commands in flight (the pipeline). It counts the commands
+  answered in a 5-second window after a second of warm-up, and times each from when its batch was
+  sent to when its reply was read. Pipelines are 1, 16 and 64 deep, and each connection reads its
+  replies before it sends more.
+- `large`: each of 1 or 4 connections sends a value with `SET`, then fetches it with `GET`, until
+  about 4 GiB has moved each way. A download's bytes are counted and thrown away as they arrive,
+  and an upload is written from a 1 MiB buffer of random bytes, so the load generator never holds
+  a value either.
+- `latency`: 0, 1 or 4 connections upload and download 64 MiB values back to back as fast as they
+  can, while 8 probe connections each send a `PING` or a `GET` of a 64-byte value every 10 ms. The
+  probes run on a thread that polls their sockets in a loop rather than sleeping, because waking a
+  sleeping thread costs hundreds of microseconds on macOS, which would be counted against the
+  server. At the same time, the same probes go to a second, idle `redis-server`, the control: it
+  has nothing to do, so its probes show what the transfers cost the machine itself (the kernel
+  moving the bytes, and the load generator's own work), which no server can avoid.
+- `transactions`: the same probes, while 0, 1 or 4 connections send `MULTI`, ten `SET`s and `EXEC`
+  at once, over and over. `EXEC` runs with every other command shut out, in both servers.
+- `blobs`: the first consumer's shape, scaled down. 4 MiB blobs are written with `SET ... PX` at
+  50 a second for 40 seconds, with an expiry of 10 seconds rather than minutes, on a fixed schedule
+  over 8 connections. It reads `used_memory` (`INFO memory`), `DBSIZE` and the memory the server
+  process holds every 2 seconds, until every blob has had time to expire. On macOS that's the
+  process's footprint (`footprint`), not the resident size `ps` reports, which goes on counting
+  pages an allocator has given back until the system takes them.
+
+Latencies are kept in histograms with buckets 0.8% wide; p50, p99 and p99.9 are read from them.
+`latency` and `blobs` time each request from when it was due, too, whenever it went out late
+because the one before it was slow: that's the usual correction for coordinated omission.
+
+**Repeats.** Every measurement but `blobs` was run 3 times. The tables give
+the median throughput and how far the slowest and fastest runs were from it, and the latency
+percentiles of the three runs put together.
+
+**The machine.** An Apple M3 Max (10 performance and 4 efficiency cores, 96 GiB), macOS 26.2,
+Rust 1.96.0. The results below were taken on 15 December 2026 from commit `3f9dfcf` (main after
+the memory-limit change) plus this change's load generator; the code they measure is the same as
+on main now.
+
+**The servers.** Both ran natively on the same machine, one at a time, each started fresh for
+each scenario, with the load generator on the same machine and talking to them over the loopback
+interface.
+
+- vapor, built from this commit with `cargo build --release` (thin LTO, one codegen unit, the
+  release profile in `Cargo.toml`), with its defaults: a tokio runtime with a worker thread per
+  core (14), 16 databases of 256 shards each, mimalloc, no memory limit, and
+  `MIMALLOC_PURGE_DELAY=0` in its environment, as the Docker image sets it. [What giving memory
+  back costs](#what-giving-memory-back-costs) has the same runs without it.
+- Redis 8.4.0 from Homebrew, with persistence off (`--save '' --appendonly no`) and two limits
+  raised so it would take the 1 GiB values at all: `--proto-max-bulk-len 2gb` (the default
+  refuses values over 512 MiB) and `--client-query-buffer-limit 4gb` (the default refuses
+  requests over 1 GiB). Everything else default, which means Redis runs commands on one thread:
+  `io-threads` is 1.
+
+**Redis runs commands on one thread and vapor on many.** That's the main difference between
+them, and it's why vapor can be faster when there's work for more than one core. A Redis
+deployment that wanted more throughput would run several instances, or turn on I/O threads;
+neither was measured here.
+
+**What limits the numbers on this machine.** The load generator and the server share the
+machine's 14 cores, and every request and reply crosses macOS's loopback interface. That puts a
+ceiling on round trips that both servers hit. With one command in flight per connection, the
+total is about 190,000 round trips a second whatever the server and however many connections:
+`redis-benchmark` sees the same, and three load generators at once got no more between them than
+one. So the unpipelined numbers below say more about macOS than about either server, and the
+pipelined ones are where the servers differ.
+
+**Noise.** Other work was running on the machine throughout (test suites of other projects, with
+load averages of 2.4 to 7 on 14 cores), so the numbers are noisier than they would be on a quiet
+machine. The spread columns show how much: mostly within a few percent, up to a third in places. A
+first full run an hour earlier, under more load, gave the same picture, with single cells up to a
+third away.
+
+**Not measured.** Redis with I/O threads or as several instances; either server on Linux, or with
+the load generator on another machine, or over a real network. `compare-docker.sh` runs the
+comparison in Docker with everything on one Docker network, but it wasn't run for these results.
+
+## Small values
+
+64-byte values over 100,000 keys, 5 seconds a measurement, median of 3 runs. Latency is per
+command, from its batch being sent to its reply.
+
+| command | conns | pipeline | vapor ops/s | spread | Redis ops/s | spread | vapor p50 / p99 / p99.9 | Redis p50 / p99 / p99.9 |
+|---|---|---|---|---|---|---|---|---|
+| SET | 1 | 1 | 54,615 | -1% / +2% | 52,942 | -1% / +1% | 18 µs / 31 µs / 38 µs | 19 µs / 31 µs / 36 µs |
+| SET | 16 | 1 | 172,447 | -1% / +0% | 176,187 | -1% / +1% | 93 µs / 137 µs / 157 µs | 89 µs / 146 µs / 160 µs |
+| SET | 64 | 1 | 192,371 | -0% / +0% | 184,219 | -2% / +2% | 332 µs / 410 µs / 449 µs | 354 µs / 475 µs / 598 µs |
+| SET | 256 | 1 | 191,444 | -0% / +0% | 183,248 | -0% / +0% | 1.34 ms / 1.47 ms / 1.53 ms | 1.33 ms / 1.91 ms / 2.23 ms |
+| SET | 1 | 16 | 558,297 | -0% / +1% | 573,488 | -4% / +2% | 26 µs / 42 µs / 52 µs | 27 µs / 39 µs / 47 µs |
+| SET | 16 | 16 | 2,325,066 | -0% / +0% | 1,319,194 | -0% / +0% | 105 µs / 189 µs / 222 µs | 191 µs / 266 µs / 305 µs |
+| SET | 64 | 16 | 2,262,067 | -0% / +0% | 1,273,238 | -2% / +0% | 424 µs / 967 µs / 1.44 ms | 840 µs / 1.29 ms / 1.47 ms |
+| SET | 256 | 16 | 2,240,796 | -0% / +1% | 1,175,277 | -3% / +3% | 1.74 ms / 4.00 ms / 4.98 ms | 3.36 ms / 6.03 ms / 6.68 ms |
+| SET | 1 | 64 | 922,551 | -0% / +3% | 1,120,819 | -1% / +8% | 61 µs / 88 µs / 109 µs | 53 µs / 73 µs / 148 µs |
+| SET | 16 | 64 | 2,231,867 | -1% / +0% | 1,862,451 | -2% / +0% | 442 µs / 758 µs / 1.18 ms | 537 µs / 791 µs / 1.03 ms |
+| SET | 64 | 64 | 2,170,643 | -0% / +0% | 1,691,238 | -3% / +6% | 1.87 ms / 3.56 ms / 4.33 ms | 2.38 ms / 3.92 ms / 4.55 ms |
+| SET | 256 | 64 | 2,168,373 | -0% / +0% | 1,639,219 | -3% / +4% | 7.37 ms / 16.1 ms / 19.8 ms | 10.6 ms / 17.2 ms / 19.4 ms |
+| GET | 1 | 1 | 53,856 | -6% / +3% | 54,705 | -0% / +2% | 18 µs / 32 µs / 38 µs | 18 µs / 30 µs / 36 µs |
+| GET | 16 | 1 | 171,569 | -2% / +1% | 170,857 | -0% / +1% | 94 µs / 140 µs / 161 µs | 93 µs / 148 µs / 164 µs |
+| GET | 64 | 1 | 190,430 | -0% / +0% | 179,185 | -1% / +0% | 336 µs / 416 µs / 455 µs | 373 µs / 494 µs / 606 µs |
+| GET | 256 | 1 | 190,049 | -3% / +0% | 175,895 | -2% / +1% | 1.34 ms / 2.06 ms / 4.39 ms | 1.54 ms / 1.94 ms / 2.31 ms |
+| GET | 1 | 16 | 526,126 | -0% / +7% | 580,566 | -1% / +1% | 27 µs / 44 µs / 65 µs | 26 µs / 39 µs / 48 µs |
+| GET | 16 | 16 | 2,634,215 | -0% / +0% | 1,463,866 | -4% / +3% | 95 µs / 153 µs / 179 µs | 176 µs / 249 µs / 342 µs |
+| GET | 64 | 16 | 2,951,081 | -0% / +0% | 1,475,094 | -0% / +0% | 344 µs / 463 µs / 532 µs | 737 µs / 1.11 ms / 1.29 ms |
+| GET | 256 | 16 | 2,981,495 | -0% / +0% | 1,458,848 | -0% / +0% | 1.38 ms / 1.58 ms / 1.69 ms | 2.61 ms / 4.62 ms / 5.01 ms |
+| GET | 1 | 64 | 1,044,486 | -1% / +1% | 1,289,472 | -2% / +0% | 55 µs / 73 µs / 84 µs | 47 µs / 60 µs / 68 µs |
+| GET | 16 | 64 | 7,780,687 | -0% / +0% | 2,475,853 | -0% / +0% | 121 µs / 230 µs / 283 µs | 397 µs / 569 µs / 606 µs |
+| GET | 64 | 64 | 9,929,904 | -0% / +0% | 2,258,637 | -1% / +4% | 397 µs / 754 µs / 909 µs | 1.75 ms / 2.90 ms / 3.31 ms |
+| GET | 256 | 64 | 10,020,798 | -13% / +0% | 2,279,424 | -3% / +3% | 1.64 ms / 3.64 ms / 12.5 ms | 7.70 ms / 11.8 ms / 13.2 ms |
+| 1 SET : 3 GET | 1 | 1 | 53,596 | -1% / +2% | 52,848 | -0% / +2% | 18 µs / 32 µs / 40 µs | 19 µs / 31 µs / 36 µs |
+| 1 SET : 3 GET | 16 | 1 | 172,547 | -0% / +0% | 177,674 | -1% / +1% | 93 µs / 137 µs / 156 µs | 90 µs / 143 µs / 157 µs |
+| 1 SET : 3 GET | 64 | 1 | 192,665 | -0% / +0% | 189,830 | -1% / +0% | 332 µs / 414 µs / 453 µs | 344 µs / 465 µs / 582 µs |
+| 1 SET : 3 GET | 256 | 1 | 191,085 | -0% / +0% | 190,584 | -0% / +0% | 1.34 ms / 1.49 ms / 1.53 ms | 1.26 ms / 1.81 ms / 2.18 ms |
+| 1 SET : 3 GET | 1 | 16 | 546,371 | -1% / +1% | 551,216 | -0% / +0% | 27 µs / 42 µs / 51 µs | 28 µs / 41 µs / 46 µs |
+| 1 SET : 3 GET | 16 | 16 | 2,613,399 | -1% / +0% | 1,402,038 | -0% / +0% | 95 µs / 160 µs / 198 µs | 183 µs / 245 µs / 287 µs |
+| 1 SET : 3 GET | 64 | 16 | 2,940,917 | -0% / +0% | 1,346,186 | -4% / +0% | 344 µs / 485 µs / 569 µs | 795 µs / 1.25 ms / 1.39 ms |
+| 1 SET : 3 GET | 256 | 16 | 2,962,819 | -0% / +0% | 1,334,202 | -1% / +0% | 1.38 ms / 1.65 ms / 1.99 ms | 2.92 ms / 5.24 ms / 5.70 ms |
+| 1 SET : 3 GET | 1 | 64 | 945,579 | -5% / +7% | 1,208,371 | -1% / +0% | 60 µs / 86 µs / 106 µs | 50 µs / 64 µs / 75 µs |
+| 1 SET : 3 GET | 16 | 64 | 6,691,038 | -0% / +0% | 2,167,987 | -0% / +0% | 141 µs / 268 µs / 332 µs | 453 µs / 668 µs / 713 µs |
+| 1 SET : 3 GET | 64 | 64 | 6,548,358 | -0% / +17% | 1,998,093 | -3% / +2% | 561 µs / 1.28 ms / 2.41 ms | 2.02 ms / 3.28 ms / 3.85 ms |
+| 1 SET : 3 GET | 256 | 64 | 7,637,687 | -20% / +1% | 1,996,122 | -7% / +2% | 2.15 ms / 5.60 ms / 19.5 ms | 8.85 ms / 14.1 ms / 15.9 ms |
+
+- **Without pipelining, both servers hit the same ceiling**, about 190,000 round trips a second,
+  from 64 connections up. That's the machine: three load generators at once got no more between
+  them, against either server.
+- **With 16 or 64 in flight on 16 or more connections, vapor answers 1.2 to 4.4 times as many.**
+  `GET` and the mix go furthest, because they spread over vapor's 14 threads where Redis has one.
+  At 16 in flight vapor's `GET`s stop at 3 million, which is 190,000 round trips a second times
+  16: the machine again.
+- **`SET` stops at 2.2 million a second** in vapor, from 16 connections and 16 in flight on,
+  where `GET` goes on to 10 million. That's the server: see finding 1 under
+  [Where the time goes](#where-the-time-goes).
+- **One connection with 16 or 64 in flight is faster in Redis**, by 3 to 25%. One connection's
+  commands run one after another in both, and Redis's path for one command is shorter.
+- Latency follows throughput: where vapor answers more, its percentiles are lower.
+
+`redis-benchmark` (`-t set,get -d 64 -r 100000 --threads 4`, its own latency figures) agrees:
+
+| command | conns | pipeline | vapor requests/s | Redis requests/s | vapor p50 / p99 | Redis p50 / p99 |
+|---|---|---|---|---|---|---|
+| SET | 1 | 1 | 49,714 | 46,685 | 15 µs / 31 µs | 23 µs / 31 µs |
+| GET | 1 | 1 | 49,714 | 49,579 | 15 µs / 31 µs | 15 µs / 23 µs |
+| SET | 16 | 1 | 133,316 | 137,912 | 71 µs / 103 µs | 79 µs / 143 µs |
+| GET | 16 | 1 | 133,316 | 142,837 | 71 µs / 103 µs | 71 µs / 135 µs |
+| SET | 64 | 1 | 153,775 | 148,104 | 223 µs / 359 µs | 247 µs / 543 µs |
+| GET | 64 | 1 | 148,038 | 148,104 | 223 µs / 751 µs | 247 µs / 527 µs |
+| SET | 256 | 1 | 153,586 | 153,586 | 831 µs / 1975 µs | 927 µs / 2103 µs |
+| GET | 256 | 1 | 159,719 | 153,657 | 839 µs / 1503 µs | 927 µs / 2079 µs |
+| SET | 1 | 16 | 441,306 | 529,101 | 31 µs / 55 µs | 31 µs / 39 µs |
+| GET | 1 | 16 | 496,524 | 567,054 | 31 µs / 47 µs | 23 µs / 31 µs |
+| SET | 16 | 16 | 1,999,600 | 1,289,990 | 95 µs / 175 µs | 175 µs / 255 µs |
+| GET | 16 | 16 | 2,104,820 | 1,481,262 | 79 µs / 135 µs | 151 µs / 215 µs |
+| SET | 64 | 16 | 2,104,377 | 1,211,828 | 319 µs / 887 µs | 735 µs / 1255 µs |
+| GET | 64 | 16 | 2,498,751 | 1,428,367 | 231 µs / 407 µs | 615 µs / 1071 µs |
+| SET | 256 | 16 | 1,900,418 | 1,210,800 | 1311 µs / 6559 µs | 3103 µs / 5327 µs |
+| GET | 256 | 16 | 2,496,879 | 1,427,756 | 863 µs / 2143 µs | 2631 µs / 4415 µs |
+
+## Large values
+
+Throughput of all transfers together, median of 3 runs. Each connection sends its value with
+`SET`, then fetches it with `GET`, until about 4 GiB has gone each way.
+
+| size | at once | vapor upload | spread | Redis upload | spread | vapor download | spread | Redis download | spread |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 MiB | 1 | 3.27 GiB/s | -3% / +2% | 10.87 GiB/s | -4% / +1% | 11.22 GiB/s | -2% / +1% | 9.50 GiB/s | -1% / +0% |
+| 1 MiB | 4 | 5.18 GiB/s | -18% / +0% | 12.45 GiB/s | -2% / +1% | 10.53 GiB/s | -0% / +2% | 11.52 GiB/s | -2% / +1% |
+| 64 MiB | 1 | 9.60 GiB/s | -4% / +5% | 8.04 GiB/s | -1% / +1% | 10.06 GiB/s | -4% / +1% | 8.43 GiB/s | -1% / +1% |
+| 64 MiB | 4 | 14.02 GiB/s | -0% / +1% | 7.67 GiB/s | -0% / +4% | 9.23 GiB/s | -5% / +1% | 8.10 GiB/s | -1% / +0% |
+| 1 GiB | 1 | 9.28 GiB/s | -4% / +6% | 8.49 GiB/s | -3% / +37% | 8.95 GiB/s | -14% / +1% | 8.13 GiB/s | -3% / +0% |
+| 1 GiB | 4 | 14.38 GiB/s | -4% / +1% | 8.05 GiB/s | -7% / +4% | 9.74 GiB/s | -0% / +1% | 7.04 GiB/s | -22% / +6% |
+
+- **From 64 MiB up, vapor is faster both ways**: uploads at 9 to 14 GiB/s against Redis's 8 or
+  so, downloads at 9 to 10 GiB/s against 7 to 8. Several uploads at once go faster in vapor and not
+  in Redis, because vapor's run on several threads.
+- **1 MiB uploads are much slower in vapor**: 3.3 GiB/s against Redis's 10.9 on one connection.
+  Most of that is `MIMALLOC_| measurement | 0 | unset | 100 |
+|---|---|---|---|
+| SET, 64 conns, 16 in flight (ops/s) | 2,350,198 (-4% / +0%) | 2,230,179 (-0% / +0%) | 2,229,347 (-0% / +0%) |
+| SET, 64 conns, 64 in flight (ops/s) | 2,294,899 (-6% / +0%) | 2,200,346 (-1% / +1%) | 2,205,133 (-0% / +0%) |
+| 1 SET : 3 GET, 64 conns, 16 in flight (ops/s) | 2,970,467 (-0% / +0%) | 2,944,307 (-2% / +0%) | 2,937,299 (-0% / +1%) |
+| 1 SET : 3 GET, 64 conns, 64 in flight (ops/s) | 7,961,792 (-0% / +0%) | 7,732,198 (-0% / +2%) | 7,841,920 (-0% / +0%) |
+| upload 1 MiB x1 | 3.90 GiB/s (-0% / +6%) | 7.40 GiB/s (-1% / +2%) | 7.06 GiB/s (-32% / +3%) |
+| upload 1 MiB x4 | 4.94 GiB/s (-26% / +3%) | 11.44 GiB/s (-0% / +0%) | 11.62 GiB/s (-0% / +1%) |
+| upload 64 MiB x1 | 9.54 GiB/s (-3% / +1%) | 13.36 GiB/s (-2% / +2%) | 13.01 GiB/s (-1% / +6%) |
+| upload 64 MiB x4 | 13.74 GiB/s (-0% / +1%) | 10.73 GiB/s (-0% / +2%) | 10.62 GiB/s (-1% / +5%) |
+| upload 1 GiB x1 | 9.70 GiB/s (-2% / +1%) | 11.68 GiB/s (-12% / +8%) | 9.59 GiB/s (-3% / +10%) |
+| upload 1 GiB x4 | 13.99 GiB/s (-1% / +0%) | 11.64 GiB/s (-3% / +11%) | 12.20 GiB/s (-0% / +10%) |
+| download 1 MiB x1 | 11.07 GiB/s (-0% / +0%) | 11.13 GiB/s (-0% / +1%) | 10.90 GiB/s (-1% / +2%) |
+| download 1 MiB x4 | 10.40 GiB/s (-1% / +1%) | 10.65 GiB/s (-3% / +1%) | 10.87 GiB/s (-0% / +3%) |
+| download 64 MiB x1 | 9.20 GiB/s (-1% / +0%) | 8.97 GiB/s (-0% / +3%) | 9.43 GiB/s (-8% / +4%) |
+| download 64 MiB x4 | 8.97 GiB/s (-1% / +3%) | 8.91 GiB/s (-4% / +6%) | 8.87 GiB/s (-3% / +2%) |
+| download 1 GiB x1 | 8.54 GiB/s (-1% / +4%) | 8.78 GiB/s (-0% / +1%) | 8.37 GiB/s (-3% / +2%) |
+| download 1 GiB x4 | 8.86 GiB/s (-1% / +2%) | 8.77 GiB/s (-5% / +1%) | 8.68 GiB/s (-5% / +7%) |_DELAY=0`: each value replaced gives its megabyte back to the
+  system, and the next one faults it in again. Without the setting vapor uploads them at
+  7.4 GiB/s, still below Redis; a 1 MiB value is exactly the large-argument threshold, so it isn't
+  streamed but read into the connection's buffer and copied into a chunk.
+
+## Small commands during large transfers
+
+Each transfer connection uploads, then downloads, 64 MiB values back to back. 8 probe connections
+send a `PING` or a `GET` every 10 ms each, for 10 s a run, 3 runs put together. "Idle server" is the
+control, probed at the same time. "From due" times a probe from when it was due rather than sent.
+
+| transfers | server | throughput | probe | p50 | p99 | p99.9 | max | p99.9 from due |
+|---|---|---|---|---|---|---|---|---|
+| 0 | vapor | none | PING | 93 µs | 170 µs | 197 µs | 274 µs | 197 µs |
+| 0 | vapor | none | GET | 93 µs | 170 µs | 202 µs | 230 µs | 204 µs |
+| 0 | vapor | none | PING, idle server | 92 µs | 168 µs | 197 µs | 242 µs | 197 µs |
+| 0 | vapor | none | GET, idle server | 93 µs | 169 µs | 194 µs | 236 µs | 194 µs |
+| 1 | vapor | 8.80 GiB/s | PING | 1.06 ms | 7.67 ms | 9.31 ms | 9.86 ms | 9.31 ms |
+| 1 | vapor | 8.80 GiB/s | GET | 1.10 ms | 7.73 ms | 9.31 ms | 9.75 ms | 9.31 ms |
+| 1 | vapor | 8.80 GiB/s | PING, idle server | 39 µs | 578 µs | 631 µs | 673 µs | 631 µs |
+| 1 | vapor | 8.80 GiB/s | GET, idle server | 40 µs | 586 µs | 635 µs | 704 µs | 635 µs |
+| 4 | vapor | 12.34 GiB/s | PING | 1.13 ms | 2.26 ms | 6.36 ms | 8.03 ms | 6.36 ms |
+| 4 | vapor | 12.34 GiB/s | GET | 1.14 ms | 2.26 ms | 6.42 ms | 9.28 ms | 6.42 ms |
+| 4 | vapor | 12.34 GiB/s | PING, idle server | 1.10 ms | 1.98 ms | 2.21 ms | 2.29 ms | 2.21 ms |
+| 4 | vapor | 12.34 GiB/s | GET, idle server | 1.09 ms | 1.98 ms | 2.21 ms | 2.32 ms | 2.23 ms |
+| 0 | Redis | none | PING | 93 µs | 171 µs | 205 µs | 707 µs | 205 µs |
+| 0 | Redis | none | GET | 93 µs | 169 µs | 201 µs | 299 µs | 201 µs |
+| 0 | Redis | none | PING, idle server | 93 µs | 175 µs | 210 µs | 956 µs | 211 µs |
+| 0 | Redis | none | GET, idle server | 94 µs | 171 µs | 204 µs | 292 µs | 204 µs |
+| 1 | Redis | 7.74 GiB/s | PING | 954 µs | 8.85 ms | 9.63 ms | 10.5 ms | 9.63 ms |
+| 1 | Redis | 7.74 GiB/s | GET | 958 µs | 8.78 ms | 9.83 ms | 10.8 ms | 9.83 ms |
+| 1 | Redis | 7.74 GiB/s | PING, idle server | 36 µs | 483 µs | 565 µs | 625 µs | 565 µs |
+| 1 | Redis | 7.74 GiB/s | GET, idle server | 36 µs | 481 µs | 549 µs | 637 µs | 549 µs |
+| 4 | Redis | 7.45 GiB/s | PING | 4.16 ms | 12.6 ms | 17.2 ms | 19.0 ms | 17.6 ms |
+| 4 | Redis | 7.45 GiB/s | GET | 4.16 ms | 12.5 ms | 17.6 ms | 20.2 ms | 17.8 ms |
+| 4 | Redis | 7.45 GiB/s | PING, idle server | 37 µs | 432 µs | 506 µs | 537 µs | 506 µs |
+| 4 | Redis | 7.45 GiB/s | GET, idle server | 37 µs | 440 µs | 514 µs | 535 µs | 514 µs |
+
+- **With no transfers**, both servers and the idle server answer in 93 µs at the median. That's
+  mostly the machine: a process idle on macOS takes tens of microseconds to wake.
+- **With four transfers, vapor's probes take what the idle server's take**, 1.1 ms at the median,
+  so the cost is the machine's, while vapor moves 12 GiB/s; vapor's tail is longer (6.4 ms against
+  2.2 at p99.9). Redis's probes take 4.2 ms at the median and 17 ms at p99.9, while it moves
+  7.5 GiB/s.
+- **With one transfer, both servers are slower than they should be**: about 1 ms at the median
+  where the idle server answers in 0.04 ms. In Redis that's one thread taking turns. In vapor it
+  shouldn't happen, and finding 2 under [Where the time goes](#where-the-time-goes) shows that
+  yielding during transfers brings it down to 0.12 ms.
+
+## Small commands during transactions
+
+The same probes, while each client sends `MULTI`, ten `SET`s and `EXEC` at once, over and over.
+
+| clients | server | throughput | probe | p50 | p99 | p99.9 | max | p99.9 from due |
+|---|---|---|---|---|---|---|---|---|
+| 0 | vapor | none | PING | 92 µs | 169 µs | 191 µs | 246 µs | 191 µs |
+| 0 | vapor | none | GET | 92 µs | 168 µs | 196 µs | 342 µs | 196 µs |
+| 0 | vapor | none | PING, idle server | 91 µs | 168 µs | 188 µs | 240 µs | 188 µs |
+| 0 | vapor | none | GET, idle server | 91 µs | 169 µs | 193 µs | 335 µs | 193 µs |
+| 1 | vapor | 38,887/s | PING | 25 µs | 77 µs | 11.9 ms | 28.5 ms | 13.8 ms |
+| 1 | vapor | 38,887/s | GET | 25 µs | 77 µs | 2.20 ms | 26.0 ms | 12.5 ms |
+| 1 | vapor | 38,887/s | PING, idle server | 25 µs | 80 µs | 2.75 ms | 33.5 ms | 24.9 ms |
+| 1 | vapor | 38,887/s | GET, idle server | 25 µs | 83 µs | 8.59 ms | 32.3 ms | 24.0 ms |
+| 4 | vapor | 105,805/s | PING | 33 µs | 65 µs | 81 µs | 101 µs | 81 µs |
+| 4 | vapor | 105,805/s | GET | 33 µs | 66 µs | 83 µs | 115 µs | 84 µs |
+| 4 | vapor | 105,805/s | PING, idle server | 29 µs | 45 µs | 54 µs | 59 µs | 54 µs |
+| 4 | vapor | 105,805/s | GET, idle server | 30 µs | 46 µs | 55 µs | 62 µs | 56 µs |
+| 0 | Redis | none | PING | 94 µs | 174 µs | 195 µs | 237 µs | 195 µs |
+| 0 | Redis | none | GET | 94 µs | 173 µs | 197 µs | 842 µs | 197 µs |
+| 0 | Redis | none | PING, idle server | 96 µs | 177 µs | 201 µs | 241 µs | 204 µs |
+| 0 | Redis | none | GET, idle server | 96 µs | 174 µs | 201 µs | 894 µs | 201 µs |
+| 1 | Redis | 35,055/s | PING | 25 µs | 61 µs | 99 µs | 145 µs | 99 µs |
+| 1 | Redis | 35,055/s | GET | 25 µs | 63 µs | 106 µs | 146 µs | 106 µs |
+| 1 | Redis | 35,055/s | PING, idle server | 25 µs | 63 µs | 99 µs | 165 µs | 99 µs |
+| 1 | Redis | 35,055/s | GET, idle server | 25 µs | 65 µs | 106 µs | 141 µs | 106 µs |
+| 4 | Redis | 89,231/s | PING | 41 µs | 69 µs | 78 µs | 88 µs | 78 µs |
+| 4 | Redis | 89,231/s | GET | 41 µs | 70 µs | 79 µs | 85 µs | 80 µs |
+| 4 | Redis | 89,231/s | PING, idle server | 28 µs | 42 µs | 48 µs | 111 µs | 49 µs |
+| 4 | Redis | 89,231/s | GET, idle server | 28 µs | 42 µs | 48 µs | 56 µs | 49 µs |
+
+Transactions this short cost the other connections nothing measurable in either server, though
+vapor's `EXEC` shuts everything else out while it runs, as Redis's does: the probes are about as
+fast as the idle server's. vapor ran 19% more transactions a second than Redis with four clients.
+The tails of several milliseconds in vapor's run with one client show on the idle server too, so
+they were the machine. A transaction of large values, or of many commands, would shut the others
+out for longer; that wasn't measured.
+
+## Blobs with an expiry
+
+4 MiB blobs written with `SET ... PX 10000` at 50 a second for 40 seconds, so about 2 GiB live at
+a time. "Process memory" is the server's footprint (see [Method](#method)).
+
+| t | vapor keys | vapor used_memory | vapor process memory | Redis keys | Redis used_memory | Redis process memory |
+|---|---|---|---|---|---|---|
+| 0 s | 1 | 4.0 MiB | 12.4 MiB | 1 | 9.0 MiB | 11.5 MiB |
+| 4 s | 200 | 800.1 MiB | 823.1 MiB | 200 | 836.2 MiB | 826.9 MiB |
+| 8 s | 400 | 1.6 GiB | 1.6 GiB | 401 | 1.6 GiB | 1.6 GiB |
+| 12 s | 501 | 2.0 GiB | 2.0 GiB | 536 | 2.1 GiB | 2.2 GiB |
+| 16 s | 501 | 2.0 GiB | 2.0 GiB | 540 | 2.1 GiB | 2.2 GiB |
+| 20 s | 501 | 2.0 GiB | 2.0 GiB | 546 | 2.2 GiB | 2.2 GiB |
+| 24 s | 501 | 2.0 GiB | 2.0 GiB | 529 | 2.1 GiB | 2.2 GiB |
+| 28 s | 500 | 2.0 GiB | 2.0 GiB | 550 | 2.2 GiB | 2.2 GiB |
+| 32 s | 500 | 2.0 GiB | 2.0 GiB | 540 | 2.1 GiB | 2.2 GiB |
+| 36 s | 501 | 2.0 GiB | 2.0 GiB | 528 | 2.1 GiB | 2.2 GiB |
+| 40 s | 500 | 2.0 GiB | 2.0 GiB | 536 | 2.1 GiB | 2.2 GiB |
+| 42 s | 400 | 1.6 GiB | 1.6 GiB | 434 | 1.7 GiB | 2.0 GiB |
+| 44 s | 300 | 1.2 GiB | 1.2 GiB | 318 | 1.2 GiB | 1.5 GiB |
+| 46 s | 200 | 800.1 MiB | 811.3 MiB | 221 | 888.4 MiB | 1.1 GiB |
+| 48 s | 100 | 400.0 MiB | 411.3 MiB | 106 | 426.6 MiB | 669.8 MiB |
+| 50 s | 0 | 0 B | 11.3 MiB | 0 | 21.0 MiB | 262.2 MiB |
+| 52 s | 0 | 0 B | 11.3 MiB | 0 | 922.0 KiB | 262.2 MiB |
+| 54 s | 0 | 0 B | 11.3 MiB | 0 | 923.0 KiB | 262.2 MiB |
+| 56 s | 0 | 0 B | 11.3 MiB | 0 | 923.0 KiB | 262.2 MiB |
+
+Both kept up. vapor held exactly the 500 blobs that hadn't expired, all the way through, and once
+the writes stopped its memory came down with `used_memory`, to 11 MiB. Redis expires by sampling,
+so it held about 7% more keys than it should (530 to 550), and ended at 262 MiB. The write
+latencies, 5 to 6 ms at the median for both, are mostly the load generator's, whose timer works in
+milliseconds: they compare the two servers, but don't measure either.
+
+## What giving memory back costs
+
+vapor with `MIMALLOC_| measurement | 0 | unset | 100 |
+|---|---|---|---|
+| SET, 64 conns, 16 in flight (ops/s) | 2,350,198 (-4% / +0%) | 2,230,179 (-0% / +0%) | 2,229,347 (-0% / +0%) |
+| SET, 64 conns, 64 in flight (ops/s) | 2,294,899 (-6% / +0%) | 2,200,346 (-1% / +1%) | 2,205,133 (-0% / +0%) |
+| 1 SET : 3 GET, 64 conns, 16 in flight (ops/s) | 2,970,467 (-0% / +0%) | 2,944,307 (-2% / +0%) | 2,937,299 (-0% / +1%) |
+| 1 SET : 3 GET, 64 conns, 64 in flight (ops/s) | 7,961,792 (-0% / +0%) | 7,732,198 (-0% / +2%) | 7,841,920 (-0% / +0%) |
+| upload 1 MiB x1 | 3.90 GiB/s (-0% / +6%) | 7.40 GiB/s (-1% / +2%) | 7.06 GiB/s (-32% / +3%) |
+| upload 1 MiB x4 | 4.94 GiB/s (-26% / +3%) | 11.44 GiB/s (-0% / +0%) | 11.62 GiB/s (-0% / +1%) |
+| upload 64 MiB x1 | 9.54 GiB/s (-3% / +1%) | 13.36 GiB/s (-2% / +2%) | 13.01 GiB/s (-1% / +6%) |
+| upload 64 MiB x4 | 13.74 GiB/s (-0% / +1%) | 10.73 GiB/s (-0% / +2%) | 10.62 GiB/s (-1% / +5%) |
+| upload 1 GiB x1 | 9.70 GiB/s (-2% / +1%) | 11.68 GiB/s (-12% / +8%) | 9.59 GiB/s (-3% / +10%) |
+| upload 1 GiB x4 | 13.99 GiB/s (-1% / +0%) | 11.64 GiB/s (-3% / +11%) | 12.20 GiB/s (-0% / +10%) |
+| download 1 MiB x1 | 11.07 GiB/s (-0% / +0%) | 11.13 GiB/s (-0% / +1%) | 10.90 GiB/s (-1% / +2%) |
+| download 1 MiB x4 | 10.40 GiB/s (-1% / +1%) | 10.65 GiB/s (-3% / +1%) | 10.87 GiB/s (-0% / +3%) |
+| download 64 MiB x1 | 9.20 GiB/s (-1% / +0%) | 8.97 GiB/s (-0% / +3%) | 9.43 GiB/s (-8% / +4%) |
+| download 64 MiB x4 | 8.97 GiB/s (-1% / +3%) | 8.91 GiB/s (-4% / +6%) | 8.87 GiB/s (-3% / +2%) |
+| download 1 GiB x1 | 8.54 GiB/s (-1% / +4%) | 8.78 GiB/s (-0% / +1%) | 8.37 GiB/s (-3% / +2%) |
+| download 1 GiB x4 | 8.86 GiB/s (-1% / +2%) | 8.77 GiB/s (-5% / +1%) | 8.68 GiB/s (-5% / +7%) |_DELAY` at 0 (as the image runs it), unset (mimalloc's default delay) and
+100 ms, a fresh server for each, median of 3 runs and the spread.
+
+| measurement | 0 | unset | 100 |
+|---|---|---|---|
+| SET, 64 conns, 16 in flight (ops/s) | 2,350,198 (-4% / +0%) | 2,230,179 (-0% / +0%) | 2,229,347 (-0% / +0%) |
+| SET, 64 conns, 64 in flight (ops/s) | 2,294,899 (-6% / +0%) | 2,200,346 (-1% / +1%) | 2,205,133 (-0% / +0%) |
+| 1 SET : 3 GET, 64 conns, 16 in flight (ops/s) | 2,970,467 (-0% / +0%) | 2,944,307 (-2% / +0%) | 2,937,299 (-0% / +1%) |
+| 1 SET : 3 GET, 64 conns, 64 in flight (ops/s) | 7,961,792 (-0% / +0%) | 7,732,198 (-0% / +2%) | 7,841,920 (-0% / +0%) |
+| upload 1 MiB x1 | 3.90 GiB/s (-0% / +6%) | 7.40 GiB/s (-1% / +2%) | 7.06 GiB/s (-32% / +3%) |
+| upload 1 MiB x4 | 4.94 GiB/s (-26% / +3%) | 11.44 GiB/s (-0% / +0%) | 11.62 GiB/s (-0% / +1%) |
+| upload 64 MiB x1 | 9.54 GiB/s (-3% / +1%) | 13.36 GiB/s (-2% / +2%) | 13.01 GiB/s (-1% / +6%) |
+| upload 64 MiB x4 | 13.74 GiB/s (-0% / +1%) | 10.73 GiB/s (-0% / +2%) | 10.62 GiB/s (-1% / +5%) |
+| upload 1 GiB x1 | 9.70 GiB/s (-2% / +1%) | 11.68 GiB/s (-12% / +8%) | 9.59 GiB/s (-3% / +10%) |
+| upload 1 GiB x4 | 13.99 GiB/s (-1% / +0%) | 11.64 GiB/s (-3% / +11%) | 12.20 GiB/s (-0% / +10%) |
+| download 1 MiB x1 | 11.07 GiB/s (-0% / +0%) | 11.13 GiB/s (-0% / +1%) | 10.90 GiB/s (-1% / +2%) |
+| download 1 MiB x4 | 10.40 GiB/s (-1% / +1%) | 10.65 GiB/s (-3% / +1%) | 10.87 GiB/s (-0% / +3%) |
+| download 64 MiB x1 | 9.20 GiB/s (-1% / +0%) | 8.97 GiB/s (-0% / +3%) | 9.43 GiB/s (-8% / +4%) |
+| download 64 MiB x4 | 8.97 GiB/s (-1% / +3%) | 8.91 GiB/s (-4% / +6%) | 8.87 GiB/s (-3% / +2%) |
+| download 1 GiB x1 | 8.54 GiB/s (-1% / +4%) | 8.78 GiB/s (-0% / +1%) | 8.37 GiB/s (-3% / +2%) |
+| download 1 GiB x4 | 8.86 GiB/s (-1% / +2%) | 8.77 GiB/s (-5% / +1%) | 8.68 GiB/s (-5% / +7%) |
+
+- **Small values don't notice.** The differences are within the runs' spread.
+- **Uploads that replace values do.** With 0, every replaced value's chunks go back to the system
+  as they're freed, and the next upload faults fresh pages in: 1 MiB uploads run at about half the
+  speed (3.9 against 7.4 GiB/s on one connection, 4.9 against 11.4 on four), and one 64 MiB upload
+  at a time at 9.5 against 13.4 GiB/s. Four large uploads at once went faster with 0, perhaps
+  because less memory stays held; that wasn't looked into.
+- **Downloads don't notice**: they free nothing.
+- **100 ms performs like the default.** Whether it gives memory back on a server that goes idle,
+  which is why the image sets 0, wasn't measured here. The memory-limit change found that the
+  default doesn't, because a delayed purge only happens when a later allocation or free gets round
+  to it, and 100 ms would be no different in that.
+
+So the setting costs about half the throughput of uploads that replace values of a megabyte or so,
+and nothing measured elsewhere. A follow-up could keep most of both: leave the delay at its
+default and have the server ask mimalloc to purge (`mi_collect`) after an expiry sweep or a large
+free, or on the timer while it's idle. That takes one `unsafe` call through `libmimalloc-sys`.
+
+## Where the time goes
+
+Four findings, each with the experiment behind it and a proposed fix, in order of what they're
+worth. None of the fixes is in this change: they're for follow-ups to decide on. The experiments
+were run on throwaway copies of the code at commit `8a6c839`; the code they changed is the same on
+main now.
+
+### 1. Writes stop scaling: two shared atomics per chunk
+
+**What was seen.** In-process, with threads calling the store directly the way handlers do
+(under the gate, through a guard, 100,000 keys, 64-byte values, mimalloc), one `SET` to three
+`GET`s scales to about 10 million operations a second at four threads and then gets slower. `SET`
+alone is worse: more threads make it slower from four on. `GET` alone scales to 31 million at 12
+threads, so the shard locks, the gate and the hash tables aren't what stops writes.
+
+**Why.** A `SET` of a small value makes a `Blob`, whose `Inner` holds an `Arc<Memory>`, and a
+`Chunk`, which holds another; each counts itself with `Memory::count`. Replacing the old value
+drops one of each, with `Memory::uncount`. That's two increments and two decrements of the
+`Arc`'s reference count, one `fetch_add` and one `fetch_sub` of `used`, and, since the reference
+count and `used` sit in the same allocation, all six atomic operations land on one cache line that
+every writing core takes turns owning. A profile (`sample`, 12 threads) has `Arc::drop_slow`
+(where the decrement and the uncount are inlined) and `Blob::extend` (where the chunk is made and
+counted) as the top two functions of the store.
+
+**The experiment.** The store, built with each of these changed, same workload, million
+operations a second (the better of two runs):
+
+| threads | as it is | without the `Arc` count | without counting `used` | neither | `used` in 64 striped counters, no `Arc` count |
+|---|---|---|---|---|---|
+| 1 | 3.7 | 3.7 | 3.8 | 3.8 | 4.0 |
+| 2 | 7.6 | 7.4 | 7.2 | 7.7 | 7.7 |
+| 4 | 10.2 | 10.3 | 9.2 | 10.7 | 10.6 |
+| 8 | 9.9 | 15.9 | 12.6 | 19.0 | 19.0 |
+| 12 | 9.0 | 18.2 | 12.3 | 23.5 | 23.7 |
+
+`SET` alone at 1, 4 and 12 threads: 2.3, 3.9 and 2.3 million as it is; 2.5, 6.9 and 15.0 with the
+last column's changes. `GET` alone is the same either way (31 million at 12).
+
+**Proposed fix**, in two steps, each worth about half:
+
+1. **Don't reference-count `Memory` per chunk and per blob.** A server has one store, which lives
+   as long as the process, so the store can own its `Memory` for good and hand out
+   `&'static Memory` (`Box::leak` once per `Store`; tests that make many stores leak a few dozen
+   bytes each), or chunks can be uncounted by whatever drops them, which always knows the store.
+   Either way a chunk no longer touches a shared line when it's made or dropped.
+2. **Stripe `used`.** Count into one of 64 counters on their own cache lines, picked by thread,
+   and add them up to read it. Reading `used` (`INFO`, the limit checks) gets slower, by 64 loads,
+   which is nothing next to a write. `try_reserve` needs check-and-count as one step against the
+   limit; it can keep doing that on a central counter for reservations while ordinary counting goes
+   to the stripes, so the limit is checked against a total that's exact for reservations and at
+   most a few in-flight small writes behind otherwise, which is what `ensure_memory` already
+   allows ("small writes can pass it by a little"). Rule 4 still holds: every count is matched by
+   an uncount, just on another stripe.
+
+A smaller one, not measured with a fix: `SystemClock::now_ms` (`mach_absolute_time`, read once
+per guard) is 12% of the samples at the top of the stack in the same profile. Redis reads the
+clock once per command too, but caches it per event loop iteration; a clock read once per
+connection read, or a coarse clock, might be worth measuring.
+
+### 2. A large transfer delays other clients' commands
+
+**What was seen.** In the [latency runs](#small-commands-during-large-transfers), one connection
+moving 64 MiB values put the median `PING` at about 1 ms where the idle control server, probed
+at the same moment, answered in 0.04 ms; that's the server's doing, not the machine's. With four
+transfers vapor and the control server were both at about 1.4 ms, but vapor's tail was longer.
+
+**Why.** The connection reads a large value straight into chunks in a loop, and writes one from
+chunks in a loop. Each read or write that doesn't have to wait returns at once, so one poll of
+the connection's task can move many megabytes before tokio's cooperative budget (128 operations)
+makes it yield. Meanwhile any task queued behind it on the same worker thread, like a probe's
+connection that just became readable, waits.
+
+**The experiment.** The server, built with `tokio::task::yield_now()` after each read in the
+large-argument loop and each write of a streamed reply, against the same build without, with the
+control server alongside (two runs of each, 6 s, 64 MiB values):
+
+| transfers | build | throughput | PING p50 | p99 | p99.9 | control server's PING p50 | p99.9 |
+|---|---|---|---|---|---|---|---|
+| 1 | as it is | 9.9–10.1 GiB/s | 0.80–0.84 ms | 8.2 ms | 9.8–9.9 ms | 0.04 ms | 0.6 ms |
+| 1 | yielding | 8.3–8.5 GiB/s | 0.12 ms | 1.8–2.0 ms | 2.5–2.7 ms | 0.05 ms | 0.6 ms |
+| 4 | as it is | 10.9–11.1 GiB/s | 1.37–1.38 ms | 3.4–4.4 ms | 6.6–6.9 ms | 1.35 ms | 2.3–2.4 ms |
+| 4 | yielding | 10.3–10.5 GiB/s | 1.43–1.47 ms | 2.2 ms | 2.4 ms | 1.41–1.46 ms | 2.4–2.5 ms |
+
+Yielding cut the median under one transfer by seven times and the tail by four, and under four
+transfers made vapor's probes indistinguishable from the idle server's. It cost 15% of one
+transfer's throughput, because it yields after every read, however small.
+
+**Proposed fix.** Yield once per chunk (a megabyte) moved rather than per read, or call
+`tokio::task::consume_budget()` per read so a long transfer runs out of budget sooner. Either
+should keep most of the latency gain for less of the throughput; that's the measurement for the
+follow-up to make.
+
+### 3. Freed memory wasn't going back to the system
+
+**What was seen**, in a first run before the memory-limit change landed: in the blob run, `used_memory` came
+back to 0 when the last blob expired, but the process held its peak (2 GiB) for as long as it was
+watched. Redis's memory came down to 273 MiB. On macOS `ps` couldn't tell, because pages mimalloc
+hands back with `MADV_FREE_REUSABLE` still count as resident there, but the process's footprint
+(`footprint`) showed 826 MB dirty after every blob had gone; with `MIMALLOC_PURGE_DELAY=0` it was
+7.7 MB. The memory-limit change found the same on Linux and now sets `MIMALLOC_PURGE_DELAY=0` in
+the image. The blob runs above were made with it set, and the blob scenario reads the footprint on
+macOS. What setting it costs is [below](#what-giving-memory-back-costs).
+
+### 4. The rest is the machine
+
+Under four 64 MiB transfers at 10 GiB/s, an idle `redis-server` probed at the same time answers
+in 1.4 ms, as slowly as vapor does: the kernel copying the bytes and the load generator's own work
+take the cores and the loopback interface, and no server can do better on this machine. And
+without pipelining, the 190,000 round trips a second that macOS's loopback allows is the limit
+for both servers, whatever they do.
+
+## Running them yourself
+
+Everything above comes from one command each. Natively, with `redis-server`, `redis-cli` and
+(optionally) `redis-benchmark` on the `PATH`:
+
+```sh
+crates/vapor-bench/compare.sh /tmp/vapor-bench
+```
+
+It builds vapor and `vapor-bench` with `--release`, then for each scenario starts a fresh vapor
+and a fresh `redis-server` with the settings above, runs the scenario against each in turn (which
+one goes first alternates), and stops them. An idle `redis-server` is the control for the latency
+runs. It writes each report as Markdown, the raw `redis-benchmark` output as CSV, and the machine,
+versions and load to `environment.txt`. `VAPOR_BENCH_SCENARIOS=small` runs one scenario,
+`VAPOR_BENCH_SERVERS=vapor` one server, and `VAPOR_BENCH_PURGE_DELAY` sets vapor's
+`MIMALLOC_PURGE_DELAY` (`0` by default, as in the image, or `unset`). Any further arguments go to
+`vapor-bench suite` (`--repeat 5`, `--sizes 1mb,64mb` where memory is short). The whole suite
+takes about an hour and a half, most of it the small-value runs, and needs about 12 GiB of free
+memory for the 1 GiB values. The purge-delay comparison above is
+`VAPOR_BENCH_SERVERS=vapor VAPOR_BENCH_SCENARIOS="small large" VAPOR_BENCH_PURGE_DELAY=unset`
+(and `100`); its small-value rows are the `SET` and mixed rows at 64 connections.
+
+In Docker, with the servers and the load generator in containers on one Docker network:
+
+```sh
+crates/vapor-bench/compare-docker.sh /tmp/vapor-bench-docker --sizes 1mb,64mb,256mb
+```
+
+It builds the image from the `Dockerfile` and `vapor-bench` in a `rust:alpine` container, and
+removes every container, network, volume and image it made when it's done.
+
+`vapor-bench` itself runs any one scenario against any server:
+
+```sh
+cargo run --release -p vapor-bench -- --addr 127.0.0.1:6379 small --ops get --conns 64 --pipeline 16
+cargo run --release -p vapor-bench -- --addr 127.0.0.1:6379 latency --size 1gb --transfers 1
+cargo run --release -p vapor-bench -- --addr 127.0.0.1:6379 transactions --clients 4 --commands 100
+cargo run --release -p vapor-bench -- --help
+```
+
+Pipelines are kept to depths a client reads as it goes: each connection sends its batch, then
+reads every reply before it sends more. It writes `key:0` up to `key:99999`, and keys under
+`bench:` and `blob:`. Point it at a server
+that holds nothing anyone wants.

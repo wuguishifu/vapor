@@ -1,0 +1,28 @@
+[package]
+name = "vapor-bench"
+description = "A load generator for vapor, or any server that speaks the Redis protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vapor-bench"
+path = "src/main.rs"
+
+[dependencies]
+vapor-resp.workspace = true
+
+bytes.workspace = true
+clap.workspace = true
+fastrand.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+# The scenarios' tests run each one briefly against a vapor server in the test's own process.
+vapor-server.workspace = true
+
+[lints]
+workspace = true

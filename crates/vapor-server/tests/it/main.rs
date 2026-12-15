@@ -15,6 +15,7 @@ mod command;
 mod command_table;
 mod config;
 mod connection;
+mod docs;
 mod handshake;
 mod health;
 mod info;
