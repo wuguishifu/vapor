@@ -182,7 +182,9 @@ mod tests {
 
     #[test]
     fn full_names_reach_subcommands() {
-        assert_eq!(by_full_name(b"GET").map(|spec| spec.name), None);
+        // vapor persists nothing, so it never has SAVE.
+        assert_eq!(by_full_name(b"SAVE").map(|spec| spec.name), None);
+        assert_eq!(by_full_name(b"GET").map(|spec| spec.name), Some("get"));
         assert_eq!(by_full_name(b"ping").map(|spec| spec.name), Some("ping"));
         assert_eq!(
             by_full_name(b"CLIENT|ID").map(|spec| spec.name),

@@ -307,8 +307,9 @@ Entry   { value: Value, expires_at: Option<u64>, last_used }
 
   The three lookups that change nothing are the three Redis has. `get` is what `GET`, `STRLEN`,
   `GETRANGE`, `MGET` and `TOUCH` do, and the read half of `SET ... GET`, `GETSET`, `GETDEL`,
-  `GETEX` and `COPY`. `peek` is what `TTL`, `TYPE`, `EXISTS` and `OBJECT` do. `inspect` is what
-  `MEMORY USAGE` does. Whatever a command that writes looks at, it looks at as `get_mut` does:
+  `GETEX` and `COPY`. `peek` is what `TTL`, `TYPE`, `EXISTS` and `OBJECT` do, and what those
+  reads do instead of `get` for a connection that has said `CLIENT NO-TOUCH ON`. `inspect` is
+  what `MEMORY USAGE` does. Whatever a command that writes looks at, it looks at as `get_mut` does:
   the key is used, and it's neither a hit nor a miss (`SET ... NX`, `RENAMENX`, `EXPIRE`,
   `APPEND`, `INCR`).
 
@@ -754,7 +755,11 @@ A handler that can grow a value by much more than its arguments (`SETRANGE` with
 reserves the growth itself before taking its guard: with the gate held is fine, with a guard
 held isn't, since making room locks shards. It builds the zeros there too, with a `BlobWriter`
 on that reservation, and under the guard only appends them: `Blob::write_at` allocates whatever
-gap it's asked to fill, which isn't work to do under a lock.
+gap it's asked to fill, which isn't work to do under a lock. The key's length can change
+between the two, so `SETRANGE` looks at it again under the guard: if the zeros it made no
+longer fit the gap, to within a large-argument threshold that it may write under the guard, it
+lets go of the guard and makes them again for the new length. A gap of up to that threshold is
+written under the guard. If the reservation fails, the command fails with `OOM`.
 
 When either check finds no room, the store makes room in this order:
 
@@ -795,6 +800,25 @@ of them often refuses to start. `ECHO` accepts a large argument and streams it b
 `SETEX`, `PSETEX`, `GETSET`, `GETDEL`, `GETEX`, `MGET`, `MSET`, `MSETNX`, `APPEND`, `STRLEN`,
 `GETRANGE`, `SUBSTR`, `SETRANGE`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`.
 
+- They follow Redis's `t_string.c` down to the order of their checks, which decides the error a
+  client sees and whether a lookup counts as a hit or a miss (see the guard table under
+  [Keyspace](#keyspace-vapor-store)). `GETEX` checks its expiry's number only once it has found
+  the key, as Redis does, so `GETEX missing EX 0` is a null.
+- A value goes into a reply as a reader of its chunks: `GET`, `MGET` and the `GET` forms stream
+  a long value, and `GETRANGE` shares the chunks of its range. `SET`, `MSET`, `APPEND` and
+  `SETRANGE` move a large argument's chunks into the value, and hand what a splice displaces to
+  the guard to free.
+- Changing a value in place (`APPEND`, `SETRANGE`, the counters) keeps the key's expiry. `SET`
+  without `KEEPTTL`, `GETSET` and `MSET` clear it.
+- `APPEND` and `SETRANGE` refuse a result longer than `proto-max-bulk-len` with Redis's
+  `string exceeds maximum allowed size (proto-max-bulk-len)`, unless it's 0, vapor's default.
+- `INCRBYFLOAT` works in the x87's 80-bit extended format, in software
+  (`command/strings/long_double.rs`): it reads numbers as glibc's `strtold` does, correctly
+  rounded and in hexadecimal too, adds with round to nearest, and prints with `%.17Lf`'s exact
+  rounding, so it answers as Redis on x86-64 does. A number of up to 5 KiB takes more work than
+  belongs under a lock, so it copies the value out, works out the sum with no guard held, and
+  stores it if the value is still the same when it locks the key again, or starts over.
+
 **Keys and expiry.** `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `RENAME`, `RENAMENX`, `COPY`, `TOUCH`,
 `KEYS`, `SCAN`, `RANDOMKEY`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`,
 `PEXPIREAT` (each with `NX`, `XX`, `GT`, `LT`), `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`,
@@ -818,6 +842,17 @@ Deliberate ones. Anything else that differs is a bug.
 
 - **Values can pass 512 MB.** `proto-max-bulk-len` defaults to no limit. `SETRANGE` and `APPEND`
   have no 512 MB ceiling.
+- **`SETRANGE` far past the end is refused with `OOM`** when the gap doesn't fit under
+  `maxmemory`, even if the store was under its limit when the command began. Redis only checks
+  the limit before the command, then allocates the gap regardless.
+- **`INCRBYFLOAT` answers as Redis on x86-64 does**, on every platform. Redis's `long double` is
+  80 bits there and 128 bits on arm64 Linux, so Redis's own answers differ by platform for some
+  inputs (`5000 + 1.1` is `5001.10000000000000009` on one and `5001.1` on the other).
+- **`SET` with a time that has passed** (`EXAT 1`) counts the key in `expired_keys` at once.
+  Redis counts it when it next looks at the key.
+- **`CLIENT NO-TOUCH` covers reads.** A command that writes counts as a use of its key either
+  way. In Redis no command but `TOUCH` does under `NO-TOUCH`, not even a `SET` that replaces
+  the value.
 - **Only values can be large.** An argument longer than the large-argument threshold (1 MiB) is
   accepted only where a command takes a value. Anywhere else (a key, an option) the command
   fails with `ERR Protocol error: argument too large` and the connection stays open. That's the
@@ -876,9 +911,9 @@ Deliberate ones. Anything else that differs is a bug.
 
   `differential!()` starts a vapor server for the test alone and takes the oracle for as long
   as the test runs: one test at a time has it, within a test process and across processes that
-  share one through `VAPOR_ORACLE_ADDR`. Each test finds it emptied (`FLUSHALL`) and with the
-  settings a test could have changed put back, so tests don't have to clean up, and one that
-  fails doesn't spoil the next. So the server at `VAPOR_ORACLE_ADDR` has to be one that holds
+  share one through `VAPOR_ORACLE_ADDR`. Each test finds it emptied (`FLUSHALL`), with the
+  settings a test could have changed put back and its counters at zero (`CONFIG RESETSTAT`),
+  so tests don't have to clean up, and one that fails doesn't spoil the next. So the server at `VAPOR_ORACLE_ADDR` has to be one that holds
   nothing anyone wants. `same` compares replies byte for byte. Where they legitimately differ
   (an id, a time, an order Redis doesn't promise) `same_by` compares a view of each, and
   `support/normalize.rs` has the usual views. A test that gives the oracle a password uses the
