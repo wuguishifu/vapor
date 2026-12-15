@@ -801,7 +801,8 @@ sent is freed a block at a time rather than held in one allocation that only gro
 connection goes on reading (see [Reading a command](#reading-a-command)). The block is a copy
 exactly as long as the replies in it, so the queue holds what `omem` says it does and little
 more (a 226 MB queue was measured at 270 MB of the process's memory); cut off the buffer
-instead, each block would keep the buffer's spare room alive with it.
+instead, each block would keep the buffer's spare room alive with it. The bytes that go before a
+value are copied out of the buffer the same way.
 
 While the socket takes what it's offered the connection writes before it reads more. A client
 that reads its replies as they come therefore has no more queued for it than one read's worth of
@@ -1456,9 +1457,9 @@ Deliberate ones. Anything else that differs is a bug.
   `VAPOR_BIN`), starts it, runs each program with `VAPOR_ADDR` set, and stops it. Each program
   checks, over RESP2 and RESP3: the handshake with and without a password and with a wrong one,
   binary-safe round trips, a 32 MiB value whole and in parts (`APPEND` up, `GETRANGE` down,
-  compared by hash), expiry, pipelines (one of 80,000 commands and 43 MB each way, which
-  redis-py and go-redis write whole before they read a reply), `MGET`/`MSET`, `SCAN` through
-  the library's own iterator, `DEL`/`UNLINK`/`EXISTS`, `MULTI`/`EXEC` through its transaction
+  compared by hash), expiry, pipelines (one of 80,000 commands, 43 MB of them with 41 MB of
+  replies, which redis-py and go-redis write whole before they read one), `MGET`/`MSET`, `SCAN`
+  through the library's own iterator, `DEL`/`UNLINK`/`EXISTS`, `MULTI`/`EXEC` through its transaction
   API, a `WATCH` retry loop that another connection forces to retry once, and the library's way
   to send any command. All three send `CLIENT SETINFO` while connecting, and on RESP3 `CLIENT
   MAINT_NOTIFICATIONS ON moving-endpoint-type internal-ip`, which vapor refuses as Redis 7.4

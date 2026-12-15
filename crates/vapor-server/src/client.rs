@@ -365,8 +365,9 @@ impl ClientEntry {
     ///
     /// The buffers are as the connection last noted them, which it does when it reads and
     /// when it writes: `qbuf` and `qbuf-free` for the read buffer, and for what it has still
-    /// to send `obl`, `oll` and `omem`. `tot-mem` is those five added up, and `events` has a
-    /// `w` while the socket hasn't taken everything, as Redis's does.
+    /// to send `obl`, `oll` and `omem`. `tot-mem` is those added up, but for `oll`, which is a
+    /// number of pieces and not of bytes. `events` has a `w` while the socket hasn't taken
+    /// everything, as Redis's does.
     pub fn describe(&self, now_ms: u64) -> String {
         let shown = self.shown.lock();
         let mut flags = String::new();

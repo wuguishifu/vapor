@@ -4,7 +4,7 @@
      Don't edit it by hand. Regenerate it with:
      VAPOR_UPDATE_DOCS=1 cargo test -p vapor-server --test it docs:: -->
 
-Every command vapor implements, 78 counting each subcommand, taken from the same table that `COMMAND INFO` and `COMMAND DOCS` report. A command that isn't here gets Redis's error for an unknown command. What each one does is what Redis 7.4 does: [Redis's documentation](https://redis.io/docs/latest/commands/) describes the arguments, which this table doesn't, and the README lists the deliberate differences.
+Every command vapor implements, 83 counting each subcommand, taken from the same table that `COMMAND INFO` and `COMMAND DOCS` report. A command that isn't here gets Redis's error for an unknown command. What each one does is what Redis 7.4 does: [Redis's documentation](https://redis.io/docs/latest/commands/) describes the arguments, which this table doesn't, and the README lists the deliberate differences.
 
 - **Arity** counts the words of a command, its name included: `2` is exactly two, `3+` is at least three.
 - **Keys** are the positions of the arguments that are keys (the name is 0), with what the command does to them in Redis's terms: `RO` read only, `RW` read and written, `OW` overwritten, `RM` removed.

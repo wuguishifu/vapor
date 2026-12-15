@@ -352,20 +352,32 @@ impl Output {
             &mut self.tail,
             &mut self.streamed,
         );
-        // Each value goes behind the bytes that come before it, which are cut off the tail
-        // for that. What follows the last one stays in the tail.
+        if self.streamed.is_empty() {
+            return;
+        }
+        let grown = self.tail.capacity() > self.high_water.saturating_mul(4);
+        // Each value goes behind the bytes that come before it, which are moved out of the tail
+        // for that: copied, for the reason `seal` gives. What follows the last one stays in the
+        // tail.
         let mut cut = 0;
         for Streamed { at, reader } in self.streamed.drain(..) {
-            let before = self.tail.split_to(at - cut).freeze();
+            let before = at - cut;
             cut = at;
-            if !before.is_empty() {
-                self.queued += before.len() as u64;
-                self.queue.push_back(Piece::Block(before));
+            if before > 0 {
+                let block = Bytes::copy_from_slice(&self.tail[..before]);
+                self.tail.advance(before);
+                self.queued += before as u64;
+                self.queue.push_back(Piece::Block(block));
             }
             if reader.has_remaining() {
                 self.queued += reader.remaining() as u64;
                 self.queue.push_back(Piece::Value(reader));
             }
+        }
+        // A buffer that this reply made much longer than the next ones need isn't kept for
+        // them, as in `seal`. What's left in it is usually the two bytes that end the value.
+        if grown {
+            self.tail = BytesMut::from(&self.tail[..]);
         }
     }
 
@@ -726,6 +738,51 @@ mod tests {
         expected.extend(encoded(Reply::bulk("y".repeat(100)), Protocol::Resp2));
         expected.extend(encoded(Reply::bulk("z".repeat(1000)), Protocol::Resp2));
         assert_eq!(drained(&mut output, 300, 16), expected);
+    }
+
+    #[test]
+    fn what_goes_before_a_value_is_a_block_of_its_own_length() {
+        let memory = Memory::new(0, 4);
+        let large = Blob::from_slice(&memory, b"abcdefghijklmnopqrstuvwxyz");
+        // Short replies before the value, and ones that make the buffer grow.
+        for len in [3, 1000] {
+            let mut output = Output::new(64);
+            let reply = || {
+                Reply::Array(vec![
+                    Reply::bulk("x".repeat(len)),
+                    Reply::Blob(large.reader()),
+                    Reply::Integer(7),
+                ])
+            };
+            let expected = encoded(reply(), Protocol::Resp2);
+            output.push(reply(), Protocol::Resp2, 10);
+            output.push(reply(), Protocol::Resp2, 10);
+            assert_eq!((output.unsealed(), output.pieces()), (2 + 4, 4));
+            assert!(output.tail.capacity() <= 256, "{}", output.tail.capacity());
+
+            // A block that shared the buffer would keep all of it alive, room included, where
+            // `queued` counts the block's bytes alone.
+            let mut sizes = Vec::new();
+            let mut all = Vec::new();
+            while let Some(piece) = output.queue.pop_front() {
+                match piece {
+                    Piece::Block(block) => {
+                        all.extend_from_slice(&block);
+                        let len = block.len();
+                        let block = block.try_into_mut().expect("the block shares its memory");
+                        sizes.push((len, block.capacity()));
+                    }
+                    Piece::Value(mut reader) => {
+                        let left = reader.remaining();
+                        all.extend_from_slice(&reader.copy_to_bytes(left));
+                    }
+                }
+            }
+            assert_eq!(sizes.len(), 2);
+            assert!(sizes.iter().all(|(len, held)| len == held), "{sizes:?}");
+            all.extend_from_slice(&output.tail);
+            assert_eq!(all, expected.repeat(2));
+        }
     }
 
     #[test]
