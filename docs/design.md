@@ -491,6 +491,31 @@ command or arity error, `NOAUTH`, `OOM`, or the too-large error in
 shouldn't be. A reservation is released when its writer is dropped, so a client that disconnects
 mid-upload gives its room back at once.
 
+The first 128 bytes of a refused argument are kept, and stand in for it among the command's
+arguments. That's as much of an argument as Redis's errors ever show (`unknown command '<name>',
+with args beginning with: ...`), so those errors come out the same as Redis's, which read the
+whole argument first.
+
+A command with a large argument runs once the two bytes after the argument have arrived too, so
+it never runs before all of it is here. Before the server waits on the socket for a large
+argument it sends the replies to the commands that came ahead of it, which would otherwise wait
+for the whole upload.
+
+**Limits before authentication.** While a password is set and the connection hasn't given it,
+the decoder has `Limits::UNAUTHENTICATED`. The connection gives the decoder its limits again
+after every command it runs and every read, since `AUTH`, `RESET` and another connection's
+`CONFIG SET requirepass` or `proto-max-bulk-len` all change them.
+
+**The read buffer.** A read is given 16 KiB of room. An argument under the large-argument
+threshold has to be whole before it's handed out, so the buffer can grow to that. Once it's
+empty again a buffer that grew past four reads' worth is replaced with a fresh one, so one such
+command doesn't leave its megabyte with the connection for as long as it stays open.
+
+**Closing.** When the server ends a connection itself (after `QUIT`, or input that isn't the
+protocol) it stops sending, then reads and throws away what the client still sends, for a second
+at most, before closing. Closing a socket with input still waiting resets the connection, and a
+reset can overtake the last reply.
+
 Arguments are `Arg::Inline(Bytes)` or `Arg::Large(Blob)`. An inline argument that's stored is
 copied into the store (`Blob::from_slice`), never kept as a slice of the read buffer, which would
 pin the whole buffer.
@@ -502,29 +527,62 @@ In Redis's order, because the order decides which error a client sees:
 1. Look the command up. Unknown: `ERR unknown command '<name>', with args beginning with: ...`.
 2. Check arity: `ERR wrong number of arguments for '<name>' command`.
 3. Check authentication: `NOAUTH Authentication required.` unless the command is flagged
-   `NO_AUTH` (`AUTH`, `HELLO`).
+   `NO_AUTH` (`AUTH`, `HELLO`, `QUIT` and `RESET`, as in Redis). A command with a large
+   argument that was refused fails here, once it has passed these three checks, with `OOM` or
+   the too-large error.
 4. For commands flagged `DENY_OOM`, `Store::ensure_memory()`:
    `OOM command not allowed when used memory > 'maxmemory'.`
 5. Inside `MULTI`, queue the command and reply `QUEUED` (all but `EXEC`, `DISCARD`, `MULTI`,
    `WATCH`, `QUIT`, `RESET`). A command refused in steps 1 to 4 marks the transaction to abort.
 6. Otherwise take the shared gate and call the handler.
 
+The unknown-command error shows the name and the arguments as Redis's does: the name cut at 128
+bytes, arguments until 128 bytes of them have been shown, each ending at its first NUL byte
+(Redis prints them as C strings), and a `\r` or `\n` as a space. A container such as `CLIENT`
+given a word it has no subcommand for answers `ERR unknown subcommand '<word>'. Try CLIENT HELP.`
+
 ### The command table
 
 ```rust
 pub struct CommandSpec {
-    pub name: &'static str,       // lowercase, as Redis's errors and COMMAND print it
+    pub name: &'static str,       // lowercase, as Redis's errors and COMMAND print it;
+                                  // a subcommand's is its full name, `client|id`
     pub arity: i32,               // Redis's convention: n is exactly n, -n is at least n
     pub flags: Flags,             // WRITE, READONLY, DENY_OOM, FAST, NO_AUTH, ADMIN, ...
-    pub keys: Keys,               // which arguments are keys: None, Range { first, last, step }
+    pub acl: Acl,                 // Redis's ACL categories, besides those the flags imply
+    pub tips: &'static [&'static str],   // Redis's hints for clients and proxies
+    pub key_specs: &'static [KeySpec],   // which arguments are keys, and what's done with them
     pub large_args: LargeArgs,    // which arguments may be large: None, At(&[..]), Every { .. }
     pub handler: fn(&mut Context<'_>, &[Arg]) -> Reply,
+    pub subcommands: &'static [CommandSpec],  // for a container such as CLIENT
+    pub docs: Docs,               // group, since, complexity, summary
 }
 ```
 
-The table is data. It drives dispatch, `COMMAND`, `COMMAND COUNT`, `COMMAND INFO`, `COMMAND DOCS`
-and the compatibility table in the docs. Each family of commands is one module exporting a slice
-of specs, and the registry lists the families. Adding a command touches one family module.
+A spec is built in a `const` with `CommandSpec::new(name, arity, handler)` and the methods that
+add the rest (`.flags(..)`, `.keys(..)`, `.large_args(..)`, `.docs(..)`).
+
+The table is data. It drives dispatch, `COMMAND`, `COMMAND COUNT`, `COMMAND INFO`, `COMMAND LIST`,
+`COMMAND DOCS` and the compatibility table in the docs. Each family of commands is one module
+exporting a slice of specs, and the registry lists the families. Adding a command touches one
+family module.
+
+What `COMMAND INFO` says about a command is how clients learn its arity, its flags and which
+arguments are keys, so each entry is Redis's, byte for byte: the flags, ACL categories, tips and
+key specs in the table are the ones Redis 7.4 reports, and a differential test walks the whole
+table and compares every entry, so a command added later is held to it without a test of its
+own. A key spec is Redis's with an `index` search and a `range` of keys, which covers every
+command vapor has. A container's entry lists the subcommands vapor has, not all of Redis's.
+
+`COMMAND DOCS` gives a part of what Redis's does: `summary` (in vapor's words), `since`, `group`
+and `complexity`, and `subcommands` for a container. It has no `arguments`. That's enough for
+`redis-cli`, which asks for it when it starts.
+
+The handler-facing API is `vapor_server::command`: `Context` (the connection's `Client`, the
+`Shared` server state, the command's own spec), `Arg` with its readers (`bytes`, `int`, `float`,
+`is("NX")`, `to_blob`, `to_reply`), `Options` for walking a command's options, and `Reply` with
+constructors for Redis's standard errors (`Reply::syntax_error()`, `Reply::wrong_type()`,
+`Reply::not_an_integer()` and so on), so that an error's wording lives in one place.
 
 Handlers are synchronous. A handler locks what it needs through `Guard`, does its pointer work,
 and returns a `Reply`. It can't await, so it can't hold a lock across one (rule 1).
@@ -540,14 +598,33 @@ into it instead, so a pipeline of small `GET`s is still one write.
 The handler has returned and released its locks before any of this happens. A reply holds
 `BlobReader`s, never a guard.
 
-The write buffer is flushed when it passes a high-water mark, and a connection doesn't read its
-next command until then, so a client that sends without reading can't grow it without bound.
+The write buffer is flushed when it passes a high-water mark (64 KiB), and a connection doesn't
+read its next command until then, so a client that sends without reading can't grow it without
+bound. A blob is copied into the write buffer if it's at most 16 KiB.
+
+`Reply::Nothing` writes nothing at all, for `SHUTDOWN`, whose client gets no reply.
 
 ### Connection state
 
 Each connection has: an id, the database it selected, its protocol, whether it has authenticated,
 its name and library info (`CLIENT SETNAME`, `CLIENT SETINFO`), its `MULTI` queue, and its
 watched keys. A registry of connections backs `CLIENT LIST`, `CLIENT INFO` and `INFO clients`.
+
+A connection that's open when `CONFIG SET requirepass` sets a password stays authenticated, as in
+Redis: only connections made afterwards have to give it. `RESET` puts a connection back as a new
+one would be, except for its library name and version, which Redis keeps too.
+
+`CLIENT LIST` prints Redis's fields in Redis's order. The ones about Redis's own buffers that
+vapor has no counterpart for (`argv-mem`, `multi-mem`, `rbs`, `rbp`, `obl`, `oll`, `omem`,
+`tot-mem`) are 0. `qbuf` and `qbuf-free` are the read buffer's.
+
+**Limits on connections.** `maxclients` is the most connections open at once: one more gets
+`-ERR max number of clients reached` and is closed, as in Redis. `timeout` closes a connection
+that has neither sent nor been sent anything for that long, without a word, as Redis does. That
+includes a client that stalls in the middle of a command or an upload, or stops reading a
+reply. `CONFIG SET timeout` reaches connections that are already waiting. Accepted sockets get
+`TCP_NODELAY`, and keepalive probes every `tcp-keepalive` seconds as Redis sets them up (probes
+a third of that apart, three unanswered and the connection is dropped).
 
 ### Configuration
 
@@ -566,27 +643,78 @@ Flags named as Redis names its settings, each also readable from the environment
 | `--timeout` | `0` (never) | Seconds before an idle connection is closed |
 | `--tcp-keepalive` | `300` | |
 | `--maxclients` | `10000` | |
-| `--proto-max-bulk-len` | `0` (no limit) | The longest argument accepted |
-| `--loglevel` | `notice` | `debug`, `verbose`, `notice`, `warning` |
+| `--proto-max-bulk-len` | `0` (no limit) | The longest argument accepted: 0, or at least Redis's minimum of `1mb` |
+| `--loglevel` | `notice` | `debug`, `verbose`, `notice`, `warning`. The log goes to standard error |
+| `--healthcheck` | | Checks a running server and exits: see [Health check](#health-check) |
+
+A value that makes no sense (`--hz 0`, a policy vapor doesn't have) is refused at startup.
 
 `CONFIG GET` answers for these, plus the handful clients ask about at startup (`save` is empty,
-`appendonly` is `no`). `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `requirepass`,
-`timeout` and `proto-max-bulk-len` while running.
+`appendonly` is `no`). Like Redis's, it takes several names and glob patterns, gives each setting
+once, and gives a name back as it was asked for.
+
+`CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `requirepass`, `timeout` and
+`proto-max-bulk-len` while running, several at once if asked, and all of them or none. Values are
+read as Redis reads them (a memory size goes through a port of its `memtoull`, quirks included)
+and refused in Redis's words. Three things differ, and are listed under
+[Differences from Redis](#differences-from-redis): the other settings are refused as Redis refuses
+one that can't change while it runs; `proto-max-bulk-len` also takes `0`; and the LFU policies
+are refused. `CONFIG SET save ""` and `CONFIG SET appendonly no` are accepted and do nothing,
+since scripts written for Redis send them to turn persistence off, and anything else for those
+two is refused.
+
+The sizes that aren't settings live in `Tuning` (`config.rs`): the chunk size and the
+large-argument threshold (1 MiB each), the room a read is given (16 KiB), the write buffer's
+high-water mark (64 KiB), the largest blob copied into the write buffer (16 KiB), and how long a
+shutdown waits for replies in flight (5 s). Tests shrink them so that a few hundred bytes cross
+every boundary.
+
+### Health check
+
+`vapor --healthcheck` connects to a server, sends `PING`, and exits 0 if it's answering and 1 if
+not, with the reason on standard error. It's what the image's `HEALTHCHECK` runs, since the image
+holds nothing else that could.
+
+- The server it checks is the one described by the same flags and `VAPOR_*` variables a server
+  reads. A server bound to every address (`0.0.0.0`, `::`) is reached on the loopback address.
+- In a container, a health check gets the image's environment but not the arguments given to
+  `docker run`. So on Linux the check reads the main process's command line
+  (`/proc/1/cmdline`), and if `vapor` is on it, whether first or after an init such as
+  `docker run --init`'s, the arguments after it go before the check's own.
+  `docker run vapor --port 7000` is checked on port 7000.
+- `+PONG` is healthy. So is `-NOAUTH`: the server is answering, and the check doesn't have to
+  know the password, which `CONFIG SET` may have changed. So is `-ERR max number of clients
+  reached`: a full server shouldn't be restarted for being busy.
 
 ### INFO and versions
 
 `INFO` reports the sections and fields clients and dashboards read: `server`, `clients`,
-`memory`, `stats`, `persistence` (`loading:0`, which ioredis waits for), `replication`
-(`role:master`), `keyspace`.
+`memory`, `persistence` (`loading:0`, which ioredis waits for), `stats`, `replication`
+(`role:master`), `cluster` (`cluster_enabled:0`, which cluster-aware clients look for) and
+`keyspace`. The layout is Redis's: sections in Redis's order whatever order they're asked for,
+any number of them by name, and `all`, `everything` and `default` for all of them. Every field
+but `vapor_version` has the name of a field Redis has in the same section.
 
-`redis_version` is `7.4.0`: libraries check it to decide which commands they may use.
-`vapor_version` is the real one, `vapor_server::VERSION`. A release build is given it as the
-`VAPOR_VERSION` environment variable at compile time; any other build reports `0.0.0`.
+`redis_version` is `7.4.0`: libraries check it to decide which commands they may use. `HELLO`
+answers the same way, with `server` as `redis` and `version` as `7.4.0`, because that reply is
+where some clients look instead. `vapor_version` is the real one, `vapor_server::VERSION`. A
+release build is given it as the `VAPOR_VERSION` environment variable at compile time; any other
+build reports `0.0.0`.
 
 ### Shutdown
 
-On `SIGTERM` or `SIGINT` the server stops accepting connections, lets commands in flight finish,
-and exits. There's nothing to save.
+On `SIGTERM` or `SIGINT`, or when a client sends `SHUTDOWN`, the server stops accepting
+connections, lets commands in flight finish, and exits with 0. There's nothing to save.
+
+- A connection waiting for its client's next command is closed at once.
+- A command that has arrived is run, and a reply being sent is sent to its end, for up to 5
+  seconds. A client that still hasn't taken its reply by then is cut off.
+- An upload that isn't complete is dropped: its command never arrived.
+
+`SHUTDOWN` takes Redis's options (`NOSAVE`, `SAVE`, `NOW`, `FORCE`) and does the same whichever
+it's given. Like Redis's, it sends no reply: the connection closes. `SHUTDOWN ABORT` answers
+`ERR No shutdown in progress.`, since a shutdown never waits on anything that could be called
+off.
 
 ## Memory limit
 
@@ -667,7 +795,11 @@ Deliberate ones. Anything else that differs is a bug.
   have no 512 MB ceiling.
 - **Only values can be large.** An argument longer than the large-argument threshold (1 MiB) is
   accepted only where a command takes a value. Anywhere else (a key, an option) the command
-  fails with `ERR Protocol error: argument too large` and the connection stays open.
+  fails with `ERR Protocol error: argument too large` and the connection stays open. That's the
+  error even where Redis, having read the argument, would have found another fault with it
+  (`PING a <2 MB>` is an arity error in Redis). A command that doesn't exist, has the wrong
+  number of arguments by its table entry, or comes from a connection that hasn't authenticated
+  still gets Redis's error for that.
 - **A download is a snapshot.** A client reading a value gets the bytes it had when the command
   ran, even if the key changes meanwhile. Redis gives the same answer by making everyone wait.
 - **Commands from different connections run in parallel.** Each command is atomic, and so is
@@ -679,6 +811,16 @@ Deliberate ones. Anything else that differs is a bug.
 - **Memory numbers differ.** vapor counts its own allocations; `used_memory` won't match Redis's
   for the same data.
 - **`INFO` and `CONFIG` cover a subset** of Redis's fields and settings.
+- **`CONFIG SET` changes fewer settings.** Only the five listed under
+  [Configuration](#configuration). `bind`, `port`, `hz`, `tcp-keepalive`, `maxclients` and
+  `loglevel`, which Redis can change while it runs, are read once at startup, and setting one is
+  refused the way Redis refuses `databases`: `can't set immutable config`. The LFU policies are
+  refused with Redis's error for an unknown policy, listing the policies vapor has.
+  `proto-max-bulk-len` takes `0`, for no limit.
+- **`COMMAND` and `CLIENT` have fewer subcommands**: the ones under [Commands](#commands). There
+  are no `HELP` subcommands. `COMMAND DOCS` has no `arguments`, and its summaries are vapor's.
+- **`HELLO` and `INFO` say Redis 7.4.0**, not the version of a Redis that's really there. See
+  [INFO and versions](#info-and-versions).
 
 ## Testing
 
@@ -686,13 +828,44 @@ Deliberate ones. Anything else that differs is a bug.
   simple models (`Vec<u8>`, a map with deadlines) with random operations and tiny chunks. The
   request decoder is tested with every way of splitting its input, and with arbitrary bytes.
 - **Integration tests** start a server in the test process on a free port and talk to it with
-  vapor's own test client.
+  vapor's own test client. They and the differential tests are one test binary,
+  `crates/vapor-server/tests/it`, with a module per area and one per command family.
 - **Differential tests** send the same commands to vapor and to a real Redis and compare the
   replies. They're the answer key for rule 5, and every command pull request adds them for its
   commands, error cases included. The oracle is the `redis:7.4` image: CI runs it as a service
   container, and locally the harness starts it with Docker, or uses the server at
   `VAPOR_ORACLE_ADDR`. Without an oracle the tests are skipped locally and fail in CI
   (`VAPOR_REQUIRE_ORACLE=1`).
+
+  A test is a few lines (`tests/it/support/mod.rs` has the whole of how):
+
+  ```rust
+  #[tokio::test]
+  async fn strlen() {
+      let mut d = differential!();
+      d.same("SET key value").await;
+      d.same("STRLEN key").await;
+      d.same("STRLEN").await; // The arity error, in Redis's words.
+  }
+  ```
+
+  `differential!()` starts a vapor server for the test alone and takes the oracle for as long
+  as the test runs: one test at a time has it, within a test process and across processes that
+  share one through `VAPOR_ORACLE_ADDR`. Each test finds it emptied (`FLUSHALL`) and with the
+  settings a test could have changed put back, so tests don't have to clean up, and one that
+  fails doesn't spoil the next. So the server at `VAPOR_ORACLE_ADDR` has to be one that holds
+  nothing anyone wants. `same` compares replies byte for byte. Where they legitimately differ
+  (an id, a time, an order Redis doesn't promise) `same_by` compares a view of each, and
+  `support/normalize.rs` has the usual views. A test that gives the oracle a password uses the
+  harness's one password, so that a test that's cut short can't lock the next one out.
+
+  The container the harness starts is tied to the test process by its standard input, and is
+  gone when the process is, however it ends.
+- **Connection tests** send the same pipeline whole, split in two at every byte, a byte at a
+  time and in random pieces, and expect the same replies each time, with the real sizes and
+  with tiny ones.
+- **Slow tests** are `#[ignore]`d with a note saying how to run them, so the default suite stays
+  quick: `cargo test -p vapor-server --test it -- --ignored`.
 - **Large-value tests** use small chunk and threshold settings to cross every boundary cheaply,
   plus a few real ones (hundreds of megabytes) that check a slow download doesn't delay other
   clients and that memory comes back.
@@ -712,10 +885,12 @@ cargo test --workspace --locked
 ### `ci.yml`
 
 On every pull request: format, lint and test, plus a build of the Docker image that runs
-`vapor --version` in it. The image build keeps cargo's registry and target dir between runs of a
-pull request (the Dockerfile's cache mounts, saved to the Actions cache), so only the first push
-compiles everything. The "CI result" job sums the others up, and is the one check to require in
-branch protection.
+`vapor --version` in it, waits for a container of it to report healthy, and checks that
+`docker stop` ends it with exit code 0. The test job has a `redis:7.4` service container for the
+differential tests, and sets `VAPOR_ORACLE_ADDR` to it and `VAPOR_REQUIRE_ORACLE=1`. The image
+build keeps cargo's registry and target dir between runs of a pull request (the Dockerfile's
+cache mounts, saved to the Actions cache), so only the first push compiles everything. The "CI
+result" job sums the others up, and is the one check to require in branch protection.
 
 ### `release.yml`
 
@@ -780,8 +955,8 @@ a pull request, and a release all use one recipe.
   included).
 - `VAPOR_VERSION` is the version the binary reports; unset or empty, it reports 0.0.0.
 
-The image has no shell or other tools, so the `HEALTHCHECK` that pull request 5 adds has to run
-the `vapor` binary itself.
+The image has no shell or other tools, so its `HEALTHCHECK` runs the binary itself:
+`vapor --healthcheck` (see [Health check](#health-check)).
 
 ## Build plan
 
@@ -825,13 +1000,19 @@ What each one delivers:
    server commands, the sweep timer, shutdown, mimalloc, logging. The integration and
    differential harnesses and their CI wiring. `ECHO` with a large argument exercises streaming
    in both directions before any data command exists. Adds a `HEALTHCHECK` to the image.
+   It needs only `Memory` from the store, so it doesn't wait for 4. Whichever of the two merges
+   second connects them: the server owns the `Store`, handlers reach it through `Context` and
+   run under the shared gate, large arguments are reserved with `Store::reserve`, `DENY_OOM`
+   commands call `Store::ensure_memory`, `SELECT` checks `Store::databases`, and the timer calls
+   `Store::sweep_expired`. Each of those places is marked in the code.
 6. **Strings.** The string commands, with differential tests for each, and large-value tests
    through `SET`, `GET`, `APPEND`, `GETRANGE` and `SETRANGE`.
 7. **Keys and expiry.** The key and expiry commands, with differential tests, including each
    rule for what keeps or clears an expiry.
 8. **Memory limit.** Making room in `reserve` and `ensure_memory`: expired keys first, then the
-   policies. `CONFIG SET maxmemory` and `maxmemory-policy`, `INFO memory`, and the resident-memory
-   test.
+   policies. `CONFIG SET maxmemory` and `maxmemory-policy` exist since 5 and change the limit and
+   the setting; here the store starts to follow the policy. `INFO memory`'s eviction fields, and
+   the resident-memory test.
 9. **Transactions.** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, with Redis's rules for
    errors while queueing and for what counts as modifying a watched key.
 10. **Conformance.** The Valkey suite subset and the client smoke tests in CI, and fixes for

@@ -24,6 +24,8 @@ indexmap = "2.14"
 mimalloc = "0.1.52"
 parking_lot = "0.12"
 proptest = "1.12"
+# tokio already depends on it: named here for TCP keepalive, which tokio doesn't expose.
+socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
