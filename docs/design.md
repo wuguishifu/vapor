@@ -473,6 +473,11 @@ a key that doesn't exist. A key that had expired when it was watched doesn't exi
 removes it first, and that isn't a change the watcher sees. A watcher that's already dirty isn't
 registered for further keys, as in Redis.
 
+`Watcher::is_told` is whether one of those changes has been reported, leaving out a deadline
+that has passed with the key not yet removed: Redis's `CLIENT_DIRTY_CAS`, which `CLIENT LIST`
+shows and which makes a transaction keep no more commands. `Watcher::signal` hands out a
+`WatchSignal` that answers the same from any thread, without the watcher.
+
 Every one of those paths reports the change through one function (`WatchTable::notify`), called
 with the key's shard locked. In a shard where nothing is watched it's one check of whether the
 shard's table of watched keys is empty. Where something is, it's one lookup in that table, by the
@@ -562,16 +567,28 @@ In Redis's order, because the order decides which error a client sees:
 1. Look the command up. Unknown: `ERR unknown command '<name>', with args beginning with: ...`.
 2. Check arity: `ERR wrong number of arguments for '<name>' command`.
 3. Check authentication: `NOAUTH Authentication required.` unless the command is flagged
-   `NO_AUTH` (`AUTH`, `HELLO`, `QUIT` and `RESET`, as in Redis). A command with a large
-   argument that was refused fails here, once it has passed these three checks, with `OOM` or
-   the too-large error.
-4. For commands flagged `DENY_OOM`, `Store::ensure_memory()`:
-   `OOM command not allowed when used memory > 'maxmemory'.`
+   `NO_AUTH` (`AUTH`, `HELLO`, `QUIT` and `RESET`, as in Redis). Inside `MULTI`, a command
+   flagged `NO_MULTI` (`SHUTDOWN`) gets `ERR Command not allowed inside a transaction`. A
+   command with a large argument that was refused fails here, once it has passed these checks,
+   with `OOM` or the too-large error.
+4. For commands flagged `DENY_OOM`, and for `EXEC` when a command it would run is,
+   `Store::ensure_memory()`: `OOM command not allowed when used memory > 'maxmemory'.` Being
+   inside `MULTI` changes nothing else here: Redis 7.4 queues a command that doesn't add data
+   whatever the memory.
 5. Inside `MULTI`, queue the command and reply `QUEUED` (all but `EXEC`, `DISCARD`, `MULTI`,
-   `WATCH`, `QUIT`, `RESET`). A command refused in steps 1 to 4 marks the transaction to abort.
+   `WATCH`, `QUIT`, `RESET`, which run). A command refused in steps 1 to 4 marks the
+   transaction to abort. `EXEC` refused is answered `EXECABORT Transaction discarded because
+   of: <the error>` and ends the transaction and the watching, inside `MULTI` or not.
 6. Otherwise take the shared gate and call the handler. The gate is released when the handler
    returns, before any of its reply is written, and what the handler removed from the store is
    freed then. Gates aren't `Send`, and nothing between taking this one and dropping it awaits.
+   `EXEC` is the exception: dispatch runs it itself, under the exclusive gate (see
+   [Commands](#commands)).
+
+Commands are counted for `INFO` as Redis counts them. `total_commands_processed` counts a
+command when it has run: not one refused in steps 1 to 4, not one queued, but each one `EXEC`
+runs, and `EXEC` itself after them. `total_error_replies` counts every error reply, a refusal
+included, and each error inside `EXEC`'s array.
 
 The unknown-command error shows the name and the arguments as Redis's does: the name cut at 128
 bytes, arguments until 128 bytes of them have been shown, each ending at its first NUL byte
@@ -648,7 +665,8 @@ bound. A blob is copied into the write buffer if it's at most 16 KiB.
 Each connection has: an id, the database it selected, its protocol, whether it has authenticated,
 its name and library info (`CLIENT SETNAME`, `CLIENT SETINFO`), its `MULTI` queue, and its
 watched keys, as the store's `Watcher`. A registry of connections backs `CLIENT LIST`,
-`CLIENT INFO` and `INFO clients`.
+`CLIENT INFO` and `INFO clients`. `RESET`, `DISCARD`, `EXEC` and the connection's end each
+drop the queue and the watcher.
 
 A connection that's open when `CONFIG SET requirepass` sets a password stays authenticated, as in
 Redis: only connections made afterwards have to give it. `RESET` puts a connection back as a new
@@ -656,7 +674,13 @@ one would be, except for its library name and version, which Redis keeps too.
 
 `CLIENT LIST` prints Redis's fields in Redis's order. The ones about Redis's own buffers that
 vapor has no counterpart for (`argv-mem`, `multi-mem`, `rbs`, `rbp`, `obl`, `oll`, `omem`,
-`tot-mem`) are 0. `qbuf` and `qbuf-free` are the read buffer's.
+`tot-mem`) are 0. `qbuf` and `qbuf-free` are the read buffer's. `cmd` is the last command the
+connection sent, queued or run (`NULL` after one that doesn't exist), and a command `EXEC` runs
+leaves it at `exec`. A connection in `MULTI` has the `x` flag and `multi=` the commands it has
+queued, and keeps both while `EXEC` runs them. One whose watched key has changed has the `d`
+flag and `watch=0`, as in Redis, which lets go of the keys then: the connection's entry holds
+the watcher's `WatchSignal`, so another connection's `CLIENT LIST` sees the change the moment
+it happens.
 
 **Limits on connections.** `maxclients` is the most connections open at once: one more gets
 `-ERR max number of clients reached` and is closed, as in Redis. `timeout` closes a connection
@@ -872,6 +896,32 @@ of them often refuses to start. `ECHO` accepts a large argument and streams it b
 
 **Transactions.** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`.
 
+- Between `MULTI` and `EXEC` dispatch checks each command as it always does and then queues it
+  (see [Dispatch](#dispatch)). Its arguments are detached from the read buffer: a small one is
+  copied, and a large one is already the store's chunks, counted in its memory, and only gets
+  another reference. A transaction `EXEC` will run none of (a command was refused, or a watched
+  key has changed) keeps no more commands, as in Redis, though each is still told `QUEUED`.
+- `EXEC` is run by dispatch, not through a handler, because a handler runs under the shared
+  gate and `Store::exclusive()` can't be taken by a thread that holds the gate. Dispatch takes
+  the exclusive gate, asks the watcher whether a watched key has changed (a deadline that had
+  passed by then counts), drops the watcher, and unless the transaction is off runs each queued
+  command through the same `call` as any command, whose shared gate is free on a thread holding
+  the exclusive one. Then it releases the gate, which frees what the commands removed, and only
+  then drops the queue and writes the replies. All of it is synchronous. Inside, nothing
+  expires, and the handlers that retry when another client changes a key in between (`SETRANGE`,
+  `INCRBYFLOAT`) never have to.
+- `EXEC` answers an array of every command's reply, errors in place; the null array (RESP3's
+  null) when a watched key changed; `EXECABORT Transaction discarded because of previous
+  errors.` when a command was refused while queueing; and `ERR EXEC without MULTI`. A `HELLO`
+  among the commands changes the protocol part way through the array, and each reply is written
+  in the protocol it was given in, as in Redis.
+- `DISCARD` and `RESET` let go of the queue in the handler, and dispatch frees it once the gate
+  is released, since a queue can hold large values that were never stored.
+- `WATCH` locks its keys together and registers each with the connection's watcher. Inside
+  `MULTI` it's `ERR WATCH inside MULTI is not allowed`, and `MULTI` inside `MULTI` is `ERR MULTI
+  calls can not be nested`; neither dooms the transaction. `UNWATCH` is queued inside `MULTI`,
+  as in Redis, and then runs too late to change what `EXEC` decided.
+
 ### Large values with ordinary clients
 
 Most clients hold a whole request or reply in memory, so past a few hundred megabytes the limit
@@ -910,6 +960,12 @@ Deliberate ones. Anything else that differs is a bug.
   ran, even if the key changes meanwhile. Redis gives the same answer by making everyone wait.
 - **Commands from different connections run in parallel.** Each command is atomic, and so is
   each transaction.
+- **A flush that changes a watched key lets go of the watched keys.** After `FLUSHDB` or
+  `FLUSHALL` removes a key a connection watches, Redis's `CLIENT LIST` keeps counting that
+  connection's watched keys (`watch=`) until it unwatches, where any other change sets it to 0.
+  vapor shows 0 after either. Whether `EXEC` runs is the same.
+- **Queued commands take memory that isn't counted**, but for large values, which are in the
+  store's chunks. Redis counts a transaction's queue in `used_memory`, as client memory.
 - **Expired keys go in deadline order**, not by sampling, and all of them go before anything is
   evicted.
 - **`SCAN` never returns a key twice**, and its cursors aren't Redis's numbers. So the keys a
@@ -1129,7 +1185,9 @@ What each one delivers:
    the setting; here the store starts to follow the policy. `INFO memory`'s eviction fields, and
    the resident-memory test.
 9. **Transactions.** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, with Redis's rules for
-   errors while queueing and for what counts as modifying a watched key.
+   errors while queueing and for what counts as modifying a watched key. `EXEC` under the
+   exclusive gate, run by dispatch. Differential tests of each rule, `WATCH` from a second
+   connection for every command family, and atomicity under load.
 10. **Conformance.** The Valkey suite subset and the client smoke tests in CI, and fixes for
     whatever they find.
 11. **Benchmarks and docs.** Throughput against Redis for small values, large-value throughput,

@@ -259,13 +259,14 @@ async fn info_reports_this_server() {
     assert_eq!(field("total_error_replies"), "0");
     assert_eq!(field("rejected_connections"), "0");
 
-    // The counters count: commands, error replies, and bytes both ways.
+    // The counters count: commands, error replies, and bytes both ways. A command refused
+    // before it runs is an error reply but not a command processed, as Redis counts them.
     client.cmd("NOSUCH").await;
     client.cmd("ECHO").await;
     drop(other);
     let again = client.cmd("INFO stats").await.text();
     let stat = |text: &str, name: &str| info_field(text, name).unwrap().parse::<u64>().unwrap();
-    assert_eq!(stat(&again, "total_commands_processed"), 4);
+    assert_eq!(stat(&again, "total_commands_processed"), 2);
     assert_eq!(stat(&again, "total_error_replies"), 2);
     // Every byte the two clients sent, this INFO's own included, as Redis counts them.
     let sent = "*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nINFO\r\n*1\r\n$6\r\nNOSUCH\r\n*1\r\n$4\r\nECHO\r\n\

@@ -12,7 +12,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use vapor_resp::Protocol;
-use vapor_store::Watcher;
+use vapor_store::{WatchSignal, Watcher};
 
 use crate::command::{Arg, CommandSpec, registry};
 
@@ -37,15 +37,25 @@ pub struct Client {
 /// A connection's transaction state: the commands queued since `MULTI`, and the keys it
 /// watches.
 ///
-/// The transactions pull request fills this in and gives it its behavior. It's here already
-/// because the connection layer owns its lifetime: `RESET` and the end of the connection
-/// discard it, and `CLIENT LIST` reports it.
+/// The commands in `command/transactions.rs` and the queueing step of dispatch give it its
+/// behavior. `RESET` and the end of the connection discard it, and `CLIENT LIST` reports it.
 #[derive(Debug, Default)]
 pub struct Transaction {
     /// The commands queued since `MULTI`. `None` outside a transaction.
     pub queue: Option<Vec<QueuedCommand>>,
     /// A command was refused while queueing, so `EXEC` has to fail with `EXECABORT`.
     pub aborted: bool,
+    /// Whether a queued command is one that's refused while the store is over its memory
+    /// limit (`DENY_OOM`). `EXEC` is refused then too, as in Redis.
+    pub deny_oom: bool,
+    /// While `EXEC` runs the queue, how many commands it holds. The queue has been taken out
+    /// to run, and `CLIENT LIST` still shows the connection in `MULTI` with them, as Redis
+    /// does.
+    pub executing: Option<usize>,
+    /// A queue that `DISCARD` or `RESET` let go of. Freeing it may take time in proportion to
+    /// the values queued, which isn't work to do under the store's gate, so dispatch drops it
+    /// once the gate is released.
+    pub retired: Option<Vec<QueuedCommand>>,
     /// What knows whether a key `WATCH` named has changed since: the store's
     /// [`Watcher`], made by `Store::watcher` at the first `WATCH` and dropped by `UNWATCH`,
     /// `EXEC` and `DISCARD`. `None` while the connection watches nothing.
@@ -70,9 +80,22 @@ impl Transaction {
         self.queue.is_some()
     }
 
+    /// Whether queueing more commands is pointless: `EXEC` will run none of them, because a
+    /// command was refused or a watched key has changed. Redis stops keeping commands then, and
+    /// so does this, which is what `CLIENT LIST`'s `multi=` shows.
+    pub fn is_doomed(&self) -> bool {
+        self.aborted || self.watcher.as_ref().is_some_and(Watcher::is_told)
+    }
+
     /// Forgets the queue and the watched keys: `DISCARD`, `RESET`, and the connection's end.
+    /// The queue is kept in `retired` for the caller to drop once it holds no gate; dropping
+    /// the watcher locks shards, so the caller holds no guard either.
     pub fn clear(&mut self) {
-        *self = Transaction::default();
+        let queue = self.queue.take();
+        *self = Transaction {
+            retired: queue,
+            ..Transaction::default()
+        };
     }
 }
 
@@ -183,19 +206,27 @@ impl Client {
         shown.no_touch = false;
         shown.multi = None;
         shown.watching = 0;
+        shown.watch_signal = None;
     }
 
     /// Copies what `CLIENT LIST` shows of the transaction into the entry. The transactions
     /// commands call this when they change it.
     pub fn publish_transaction(&mut self) {
+        let transaction = &self.transaction;
         let mut shown = self.entry.shown.lock();
-        shown.multi = self.transaction.queue.as_ref().map(Vec::len);
-        shown.watching = self.transaction.watcher.as_ref().map_or(0, Watcher::len);
+        shown.multi = transaction
+            .queue
+            .as_ref()
+            .map(Vec::len)
+            .or(transaction.executing);
+        shown.watching = transaction.watcher.as_ref().map_or(0, Watcher::len);
+        shown.watch_signal = transaction.watcher.as_ref().map(Watcher::signal);
     }
 
-    /// Notes the command about to run, for `CLIENT LIST`'s `cmd=`.
-    pub(crate) fn running(&self, spec: &'static CommandSpec) {
-        let address = std::ptr::from_ref(spec) as usize;
+    /// Notes the command about to run, for `CLIENT LIST`'s `cmd=`: `None` for one that
+    /// doesn't exist, which Redis shows as `NULL`.
+    pub(crate) fn running(&self, spec: Option<&'static CommandSpec>) {
+        let address = spec.map_or(0, |spec| std::ptr::from_ref(spec) as usize);
         self.entry.last_command.store(address, Ordering::Relaxed);
     }
 }
@@ -243,6 +274,9 @@ struct Shown {
     /// How many commands are queued in `MULTI`, if the connection is in one.
     multi: Option<usize>,
     watching: usize,
+    /// Whether the watcher has been told of a change, which can happen while the connection
+    /// sits idle: another connection's command tells it.
+    watch_signal: Option<WatchSignal>,
 }
 
 impl ClientEntry {
@@ -271,6 +305,7 @@ impl ClientEntry {
                 no_touch: false,
                 multi: None,
                 watching: 0,
+                watch_signal: None,
             }),
             wake: Notify::new(),
         }
@@ -292,7 +327,20 @@ impl ClientEntry {
 
     /// How many keys the connection watches.
     pub fn watching(&self) -> usize {
-        self.shown.lock().watching
+        self.shown.lock().watching()
+    }
+
+    /// Counts a command run, for `INFO`'s `total_commands_processed`. Only the connection's own
+    /// task writes these counters, so a load and a store will do.
+    pub(crate) fn count_command(&self) {
+        let commands = &self.commands;
+        commands.store(commands.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    /// Counts an error reply, for `INFO`'s `total_error_replies`.
+    pub(crate) fn count_error_reply(&self) {
+        let errors = &self.error_replies;
+        errors.store(errors.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 
     /// The connection's line in `CLIENT LIST`, without the line break: Redis's fields, in
@@ -303,6 +351,9 @@ impl ClientEntry {
         let mut flags = String::new();
         if shown.multi.is_some() {
             flags.push('x');
+        }
+        if shown.is_dirty() {
+            flags.push('d');
         }
         if shown.no_evict {
             flags.push('e');
@@ -336,7 +387,7 @@ impl ClientEntry {
             flags,
             shown.db,
             shown.multi.map_or(-1, |queued| queued as i64),
-            shown.watching,
+            shown.watching(),
             self.read_buffer.load(Ordering::Relaxed),
             self.read_buffer_free.load(Ordering::Relaxed),
             command,
@@ -348,6 +399,19 @@ impl ClientEntry {
             c_string(&shown.lib_version),
         );
         line
+    }
+}
+
+impl Shown {
+    /// Whether a watched key has changed: Redis's `d` flag.
+    fn is_dirty(&self) -> bool {
+        self.watch_signal.as_ref().is_some_and(WatchSignal::is_told)
+    }
+
+    /// How many keys the connection watches, as Redis counts them: none once one has changed,
+    /// since Redis lets go of them all then.
+    fn watching(&self) -> usize {
+        if self.is_dirty() { 0 } else { self.watching }
     }
 }
 
@@ -535,6 +599,43 @@ mod tests {
         client.reset(true);
         assert!(!client.transaction.is_active());
         assert!(entry.describe(0).contains(" multi=-1 watch=0 "));
+    }
+
+    #[test]
+    fn a_changed_watched_key_shows_at_once_without_publishing() {
+        let store = vapor_store::Store::new(vapor_store::StoreConfig::default());
+        let entry = entry(1);
+        let mut client = Client::new(Arc::clone(&entry), true);
+        let mut watcher = store.watcher();
+        store.db(0).lock(&[b"a", b"b"]).watch(b"a", &mut watcher);
+        store.db(0).lock(&[b"b"]).watch(b"b", &mut watcher);
+        client.transaction.watcher = Some(watcher);
+        client.publish_transaction();
+        assert!(entry.describe(0).contains(" flags=N "));
+        assert!(entry.describe(0).contains(" watch=2 "));
+
+        // Another connection changes a key: Redis's `d`, and the keys let go of.
+        let value = vapor_store::Value::String(vapor_store::Blob::from_slice(store.memory(), b"x"));
+        (store.db(0).lock(&[b"b"])).set(b"b", value, vapor_store::Expiry::Clear);
+        let line = entry.describe(0);
+        assert!(line.contains(" flags=d "), "{line}");
+        assert!(line.contains(" multi=-1 watch=0 "), "{line}");
+        assert!(client.transaction.is_doomed());
+
+        // In MULTI, then running the queue: still shown in MULTI, with what it's running.
+        client.transaction.queue = Some(Vec::new());
+        client.publish_transaction();
+        assert!(entry.describe(0).contains(" flags=xd "));
+        client.transaction.queue = None;
+        client.transaction.executing = Some(3);
+        client.transaction.watcher = None;
+        client.publish_transaction();
+        let line = entry.describe(0);
+        assert!(line.contains(" flags=x "), "{line}");
+        assert!(line.contains(" multi=3 watch=0 "), "{line}");
+        client.transaction.clear();
+        client.publish_transaction();
+        assert!(entry.describe(0).contains(" flags=N "));
     }
 
     #[test]

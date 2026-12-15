@@ -18,7 +18,7 @@ mod watch;
 pub use db::{Db, FlushedKeys};
 pub use gate::{ExclusiveGate, SharedGate};
 pub use guard::{EntryMut, EntryRef, Guard};
-pub use watch::Watcher;
+pub use watch::{WatchSignal, Watcher};
 
 /// How a [`Store`] is set up.
 #[derive(Clone, Debug)]
