@@ -11,8 +11,11 @@
 # numbers. Everything it starts is stopped when it exits, however it exits.
 #
 # Environment:
-#   VAPOR_BENCH_SCENARIOS   which to run, of: small large latency blobs redis-benchmark
-#                           (default: all of them)
+#   VAPOR_BENCH_SCENARIOS   which to run, of: small large latency transactions blobs
+#                           redis-benchmark (default: all of them)
+#   VAPOR_BENCH_SERVERS     which servers, of: vapor redis (default: both)
+#   VAPOR_BENCH_PURGE_DELAY what vapor gets as MIMALLOC_PURGE_DELAY: a number of milliseconds,
+#                           or "unset" (default 0, as the Docker image sets it)
 #   VAPOR_BENCH_PORT        the first of the three ports it uses (default 16379)
 
 set -euo pipefail
@@ -20,7 +23,9 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=${1:-$ROOT/target/bench/$(date +%Y%m%d-%H%M%S)}
 shift || true
-SCENARIOS=${VAPOR_BENCH_SCENARIOS:-small large latency blobs redis-benchmark}
+SCENARIOS=${VAPOR_BENCH_SCENARIOS:-small large latency transactions blobs redis-benchmark}
+read -r -a order <<<"${VAPOR_BENCH_SERVERS:-vapor redis}"
+PURGE_DELAY=${VAPOR_BENCH_PURGE_DELAY:-0}
 PORT=${VAPOR_BENCH_PORT:-16379}
 VAPOR_PORT=$PORT
 REDIS_PORT=$((PORT + 1))
@@ -58,7 +63,13 @@ wait_ready() {
 # Starts a server and sets SERVER_PID.
 start() {
   case $1 in
-    vapor) "$VAPOR" --port "$VAPOR_PORT" --loglevel warning 2>>"$OUT/vapor.log" & ;;
+    vapor)
+      if [ "$PURGE_DELAY" = unset ]; then
+        env -u MIMALLOC_PURGE_DELAY "$VAPOR" --port "$VAPOR_PORT" --loglevel warning 2>>"$OUT/vapor.log" &
+      else
+        MIMALLOC_PURGE_DELAY=$PURGE_DELAY "$VAPOR" --port "$VAPOR_PORT" --loglevel warning 2>>"$OUT/vapor.log" &
+      fi
+      ;;
     redis) redis-server --port "$REDIS_PORT" "${REDIS_FLAGS[@]}" >>"$OUT/redis.log" 2>&1 & ;;
   esac
   SERVER_PID=$!
@@ -85,6 +96,7 @@ port() {
   echo "os: $(uname -sr)"
   echo "vapor: $("$VAPOR" --version), $(cd "$ROOT" && rustc --version)"
   echo "redis: $(redis-server --version)"
+  echo "vapor environment: MIMALLOC_PURGE_DELAY=$PURGE_DELAY"
   echo "redis flags: ${REDIS_FLAGS[*]}"
   echo "suite flags: $*"
   echo "load before: $(uptime)"
@@ -94,7 +106,6 @@ redis-server --port "$CONTROL_PORT" --save '' --appendonly no >>"$OUT/control.lo
 STARTED+=("$!")
 wait_ready "$CONTROL_PORT"
 
-order=(vapor redis)
 for scenario in $SCENARIOS; do
   for name in "${order[@]}"; do
     echo "== $scenario: $name" >&2
@@ -118,7 +129,9 @@ for scenario in $SCENARIOS; do
     stop "$SERVER_PID"
   done
   # Take turns going first, so neither always runs on a machine the other has just warmed.
-  order=("${order[1]}" "${order[0]}")
+  if [ "${#order[@]}" = 2 ]; then
+    order=("${order[1]}" "${order[0]}")
+  fi
 done
 
 echo "load after: $(uptime)" >>"$OUT/environment.txt"

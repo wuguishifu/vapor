@@ -45,7 +45,7 @@ pub struct Sample {
     pub keys: i64,
     /// `used_memory` from `INFO memory`.
     pub used_memory: Option<u64>,
-    /// Resident memory, when the server's process is known.
+    /// The memory the server's process holds, when it's known: see [`resident_memory`].
     pub rss: Option<u64>,
 }
 
@@ -147,8 +147,19 @@ pub fn info_field(info: &Value, name: &str) -> Option<u64> {
     })
 }
 
-/// A process's resident memory in bytes, from `ps`, which macOS and Linux both have.
+/// The memory a process holds, in bytes. On macOS that's its footprint (`footprint`), the
+/// memory it has dirtied and not given back: the resident count `ps` reports there goes on
+/// counting pages an allocator has handed back with `MADV_FREE_REUSABLE` until the system takes
+/// them, so it can't show whether freed memory went back. Elsewhere it's the resident memory
+/// that `ps` reports.
 fn resident_memory(pid: u32) -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        let output = std::process::Command::new("footprint")
+            .args(["-f", "bytes", &pid.to_string()])
+            .output()
+            .ok()?;
+        return footprint_bytes(&String::from_utf8_lossy(&output.stdout));
+    }
     let output = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
@@ -158,6 +169,12 @@ fn resident_memory(pid: u32) -> Option<u64> {
         .parse()
         .ok()?;
     Some(kib * 1024)
+}
+
+/// The number in `footprint -f bytes`'s `Footprint: 2359608 B` line.
+fn footprint_bytes(output: &str) -> Option<u64> {
+    let (_, after) = output.split_once("Footprint: ")?;
+    after.split_whitespace().next()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -179,6 +196,14 @@ mod tests {
             text: "used_memory:5\r\n".into(),
         };
         assert_eq!(info_field(&verbatim, "used_memory"), Some(5));
+    }
+
+    #[test]
+    fn a_footprint_is_read_in_bytes() {
+        let output =
+            "=====\nzsh [5704]: 64-bit    Footprint: 2359608 B (16384 bytes per page)\n=====\n";
+        assert_eq!(footprint_bytes(output), Some(2_359_608));
+        assert_eq!(footprint_bytes("nothing"), None);
     }
 
     #[test]

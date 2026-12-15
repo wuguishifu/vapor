@@ -11,15 +11,15 @@
 # when it exits, however it exits.
 #
 # Environment:
-#   VAPOR_BENCH_SCENARIOS   which to run, of: small large latency blobs redis-benchmark
-#                           (default: all of them)
+#   VAPOR_BENCH_SCENARIOS   which to run, of: small large latency transactions blobs
+#                           redis-benchmark (default: all of them)
 
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=${1:-$ROOT/target/bench/docker-$(date +%Y%m%d-%H%M%S)}
 shift || true
-SCENARIOS=${VAPOR_BENCH_SCENARIOS:-small large latency blobs redis-benchmark}
+SCENARIOS=${VAPOR_BENCH_SCENARIOS:-small large latency transactions blobs redis-benchmark}
 RUST_VERSION=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")
 PREFIX=vapor-bench-$$
 NETWORK=$PREFIX

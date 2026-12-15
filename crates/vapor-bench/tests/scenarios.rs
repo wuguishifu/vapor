@@ -94,6 +94,7 @@ async fn probes_are_timed_during_transfers() {
                 size: 2 << 20,
                 transfers: 1,
                 mode,
+                transaction_len: 0,
                 probes: 2,
                 interval: Duration::from_millis(2),
                 duration: Duration::from_millis(200),
@@ -113,6 +114,38 @@ async fn probes_are_timed_during_transfers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probes_are_timed_during_transactions() {
+    let (target, _stop) = server().await;
+    let outcome = latency::run(
+        &target,
+        &latency::Config {
+            size: 0,
+            transfers: 2,
+            mode: latency::Mode::Transactions,
+            transaction_len: 10,
+            probes: 2,
+            interval: Duration::from_millis(2),
+            duration: Duration::from_millis(200),
+            control: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(outcome.ping.sent.count() > 10);
+    assert!(
+        outcome.transferred > 10,
+        "{} transactions",
+        outcome.transferred
+    );
+    let mut conn = target.connect().await.unwrap();
+    assert_eq!(
+        conn.command(&["DBSIZE"]).await.unwrap(),
+        vapor_resp::Value::Integer(0),
+        "the transactions' keys are gone again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_control_server_is_probed_alongside() {
     let (target, _stop) = server().await;
     let (control, _stop_control) = server().await;
@@ -122,6 +155,7 @@ async fn a_control_server_is_probed_alongside() {
             size: 2 << 20,
             transfers: 1,
             mode: latency::Mode::Both,
+            transaction_len: 0,
             probes: 2,
             interval: Duration::from_millis(2),
             duration: Duration::from_millis(200),
@@ -175,7 +209,7 @@ async fn blobs_expire_and_their_memory_is_seen_to_go() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_quick_suite_writes_every_report() {
     let (target, _stop) = server().await;
-    let (small, large, latency, blobs) = cli::suite(&SuiteArgs {
+    let (small, large, latency, transactions, blobs) = cli::suite(&SuiteArgs {
         quick: true,
         sizes: None,
         repeat: None,
@@ -187,12 +221,16 @@ async fn the_quick_suite_writes_every_report() {
         cli::run_small(&target, &small, "vapor").await.unwrap(),
         cli::run_large(&target, &large, "vapor").await.unwrap(),
         cli::run_latency(&target, &latency, "vapor").await.unwrap(),
+        cli::run_transactions(&target, &transactions, "vapor")
+            .await
+            .unwrap(),
         cli::run_blobs(&target, &blobs, "vapor").await.unwrap(),
     ];
     for (report, heading) in reports.iter().zip([
         "### Small values: vapor",
         "### Large values: vapor",
         "### Small commands during large transfers: vapor",
+        "### Small commands during transactions: vapor",
         "### Blobs with an expiry: vapor",
     ]) {
         assert!(report.starts_with(heading), "{report}");

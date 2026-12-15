@@ -53,9 +53,11 @@ pub enum Scenario {
     Large(LargeArgs),
     /// The latency of PING and GET on other connections while large values move
     Latency(LatencyArgs),
+    /// The latency of PING and GET on other connections while clients run transactions
+    Transactions(TransactionsArgs),
     /// A steady stream of blobs with an expiry, and the server's memory over time
     Blobs(BlobsArgs),
-    /// All four, with the settings docs/benchmarks.md reports
+    /// All of them, with the settings docs/benchmarks.md reports
     Suite(SuiteArgs),
 }
 
@@ -73,7 +75,7 @@ pub struct SmallArgs {
     #[arg(long, value_delimiter = ',', default_value = "1,16,64,256")]
     pub conns: Vec<usize>,
     /// Commands each connection has in flight
-    #[arg(long, value_delimiter = ',', default_value = "1,16")]
+    #[arg(long, value_delimiter = ',', default_value = "1,16,64")]
     pub pipeline: Vec<usize>,
     /// How many keys the commands pick from
     #[arg(long, default_value_t = 100_000)]
@@ -137,6 +139,31 @@ pub struct LatencyArgs {
 }
 
 #[derive(Clone, Debug, Args)]
+pub struct TransactionsArgs {
+    /// Numbers of clients running transactions at once to measure under. 0 is the probes alone
+    #[arg(long, value_delimiter = ',', default_value = "0,1,4")]
+    pub clients: Vec<usize>,
+    /// `SET`s in each transaction
+    #[arg(long, default_value_t = 10)]
+    pub commands: usize,
+    /// Probe connections
+    #[arg(long, default_value_t = 8)]
+    pub probes: usize,
+    /// How often each probe sends a command
+    #[arg(long, default_value = "10ms", value_parser = parse_duration)]
+    pub interval: Duration,
+    /// How long the probes run each time
+    #[arg(long, default_value = "10s", value_parser = parse_duration)]
+    pub duration: Duration,
+    /// Runs of each measurement. Their probes are put together
+    #[arg(long, default_value_t = 3)]
+    pub repeat: usize,
+    /// An idle server, as host:port, to probe at the same time as a control
+    #[arg(long)]
+    pub control: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
 pub struct BlobsArgs {
     /// Bytes in each blob
     #[arg(long, default_value = "4mb", value_parser = parse_size)]
@@ -156,7 +183,8 @@ pub struct BlobsArgs {
     /// Connections the writes are spread over
     #[arg(long, default_value_t = 8)]
     pub writers: usize,
-    /// The server's process id, to report its resident memory as well (same machine only)
+    /// The server's process id, to report the memory the process holds as well (same machine
+    /// only): its footprint on macOS, its resident memory elsewhere
     #[arg(long)]
     pub pid: Option<u32>,
 }
@@ -179,7 +207,7 @@ pub struct SuiteArgs {
     #[arg(long)]
     pub control: Option<String>,
     /// Only these scenarios
-    #[arg(long, value_delimiter = ',', value_parser = ["small", "large", "latency", "blobs"])]
+    #[arg(long, value_delimiter = ',', value_parser = ["small", "large", "latency", "transactions", "blobs"])]
     pub only: Vec<String>,
 }
 
@@ -209,9 +237,12 @@ impl Cli {
                 Scenario::Small(args) => print(run_small(&target, args, &label).await?),
                 Scenario::Large(args) => print(run_large(&target, args, &label).await?),
                 Scenario::Latency(args) => print(run_latency(&target, args, &label).await?),
+                Scenario::Transactions(args) => {
+                    print(run_transactions(&target, args, &label).await?);
+                }
                 Scenario::Blobs(args) => print(run_blobs(&target, args, &label).await?),
                 Scenario::Suite(args) => {
-                    let (small, large, latency, blobs) = suite(args);
+                    let (small, large, latency, transactions, blobs) = suite(args);
                     let wanted =
                         |name: &str| args.only.is_empty() || args.only.iter().any(|o| o == name);
                     if wanted("small") {
@@ -222,6 +253,9 @@ impl Cli {
                     }
                     if wanted("latency") {
                         print(run_latency(&target, &latency, &label).await?);
+                    }
+                    if wanted("transactions") {
+                        print(run_transactions(&target, &transactions, &label).await?);
                     }
                     if wanted("blobs") {
                         print(run_blobs(&target, &blobs, &label).await?);
@@ -242,13 +276,23 @@ fn progress(text: &str) {
 }
 
 /// The settings for each scenario that the suite runs.
-pub fn suite(args: &SuiteArgs) -> (SmallArgs, LargeArgs, LatencyArgs, BlobsArgs) {
+pub fn suite(
+    args: &SuiteArgs,
+) -> (
+    SmallArgs,
+    LargeArgs,
+    LatencyArgs,
+    TransactionsArgs,
+    BlobsArgs,
+) {
     let mut small: SmallArgs = defaults();
     let mut large: LargeArgs = defaults();
     let mut latency: LatencyArgs = defaults();
+    let mut transactions: TransactionsArgs = defaults();
     let mut blobs: BlobsArgs = defaults();
     if args.quick {
         small.conns = vec![1, 16];
+        small.pipeline = vec![1, 16];
         small.keys = 1000;
         small.warmup = Duration::from_millis(100);
         small.duration = Duration::from_millis(300);
@@ -260,6 +304,9 @@ pub fn suite(args: &SuiteArgs) -> (SmallArgs, LargeArgs, LatencyArgs, BlobsArgs)
         latency.transfers = vec![0, 1];
         latency.duration = Duration::from_millis(500);
         latency.repeat = 1;
+        transactions.clients = vec![0, 1];
+        transactions.duration = Duration::from_millis(500);
+        transactions.repeat = 1;
         blobs.size = 1 << 20;
         blobs.rate = 20.0;
         blobs.ttl = Duration::from_millis(500);
@@ -274,10 +321,12 @@ pub fn suite(args: &SuiteArgs) -> (SmallArgs, LargeArgs, LatencyArgs, BlobsArgs)
         small.repeat = repeat;
         large.repeat = repeat;
         latency.repeat = repeat;
+        transactions.repeat = repeat;
     }
     blobs.pid = args.pid;
     latency.control.clone_from(&args.control);
-    (small, large, latency, blobs)
+    transactions.control.clone_from(&args.control);
+    (small, large, latency, transactions, blobs)
 }
 
 fn percentiles(histogram: &Histogram) -> [String; 3] {
@@ -408,9 +457,116 @@ fn per_second(bytes_per_sec: f64) -> String {
 }
 
 pub async fn run_latency(target: &Target, args: &LatencyArgs, label: &str) -> io::Result<String> {
-    let repeat = args.repeat.max(1);
+    let probes = Probes {
+        probes: args.probes,
+        interval: args.interval,
+        duration: args.duration,
+        repeat: args.repeat,
+        control: args.control.clone(),
+    };
+    let table = probe_table(target, &probes, "transfers", &args.transfers, |transfers| {
+        lat::Config {
+            size: args.size,
+            transfers,
+            mode: args.mode,
+            transaction_len: 0,
+            probes: args.probes,
+            interval: args.interval,
+            duration: args.duration,
+            control: None,
+        }
+    })
+    .await?;
+    let mode = match args.mode {
+        lat::Mode::Upload | lat::Mode::Transactions => "uploads",
+        lat::Mode::Download => "downloads",
+        lat::Mode::Both => "uploads and downloads, in turn,",
+    };
+    Ok(format!(
+        "### Small commands during large transfers: {label}\n\nEach transfer connection \
+         {mode} {} values back to back. {}\n\n{table}",
+        size(args.size),
+        probes.describe("transfers"),
+    ))
+}
+
+pub async fn run_transactions(
+    target: &Target,
+    args: &TransactionsArgs,
+    label: &str,
+) -> io::Result<String> {
+    let probes = Probes {
+        probes: args.probes,
+        interval: args.interval,
+        duration: args.duration,
+        repeat: args.repeat,
+        control: args.control.clone(),
+    };
+    let table = probe_table(target, &probes, "clients", &args.clients, |clients| {
+        lat::Config {
+            size: 0,
+            transfers: clients,
+            mode: lat::Mode::Transactions,
+            transaction_len: args.commands,
+            probes: args.probes,
+            interval: args.interval,
+            duration: args.duration,
+            control: None,
+        }
+    })
+    .await?;
+    Ok(format!(
+        "### Small commands during transactions: {label}\n\nEach client sends `MULTI`, {} \
+         `SET`s of 64-byte values and `EXEC` at once, waits for the replies, and goes again. \
+         The throughput column is transactions a second, all clients together. {}\n\n{table}",
+        args.commands,
+        probes.describe("transactions"),
+    ))
+}
+
+/// How the probes of a latency run are set up.
+struct Probes {
+    probes: usize,
+    interval: Duration,
+    duration: Duration,
+    repeat: usize,
+    control: Option<String>,
+}
+
+impl Probes {
+    fn describe(&self, load: &str) -> String {
+        let mut text = format!(
+            "{} probe connections each send a PING or a GET of a 64-byte value every {}, for {} \
+             a run, {} runs put together. Latency is from when a probe was sent; \"from due\" is \
+             from when it was due, which is later when the probe before it on its connection was \
+             still waiting.",
+            self.probes,
+            human_duration(self.interval),
+            human_duration(self.duration),
+            self.repeat.max(1),
+        );
+        if self.control.is_some() {
+            let _ = write!(
+                text,
+                " The idle server is a second server, with nothing else to do, probed at the \
+                 same time: what its probes see is what the {load} cost the machine itself."
+            );
+        }
+        text
+    }
+}
+
+/// Runs the probes under each amount of load, and tabulates them.
+async fn probe_table(
+    target: &Target,
+    probes: &Probes,
+    load: &str,
+    amounts: &[usize],
+    config: impl Fn(usize) -> lat::Config,
+) -> io::Result<String> {
+    let repeat = probes.repeat.max(1);
     let mut table = Table::new([
-        "transfers",
+        load,
         "throughput",
         "probe",
         "p50",
@@ -420,18 +576,13 @@ pub async fn run_latency(target: &Target, args: &LatencyArgs, label: &str) -> io
         "p99.9 from due",
         "max from due",
     ]);
-    for &transfers in &args.transfers {
+    for &amount in amounts {
         let config = lat::Config {
-            size: args.size,
-            transfers,
-            mode: args.mode,
-            probes: args.probes,
-            interval: args.interval,
-            duration: args.duration,
-            control: args.control.clone().map(|addr| Target {
+            control: probes.control.clone().map(|addr| Target {
                 addr,
                 password: None,
             }),
+            ..config(amount)
         };
         let mut ping = lat::Probe::default();
         let mut get = lat::Probe::default();
@@ -441,7 +592,7 @@ pub async fn run_latency(target: &Target, args: &LatencyArgs, label: &str) -> io
         for run in 0..repeat {
             let outcome = lat::run(target, &config).await?;
             progress(&format!(
-                "latency: {transfers} transfers run {}: PING p99.9 {}, GET p99.9 {}",
+                "latency: {amount} {load} run {}: PING p99.9 {}, GET p99.9 {}",
                 run + 1,
                 latency(outcome.ping.sent.quantile(0.999)),
                 latency(outcome.get.sent.quantile(0.999)),
@@ -456,24 +607,26 @@ pub async fn run_latency(target: &Target, args: &LatencyArgs, label: &str) -> io
                 merge(&mut control_ping, p);
                 merge(&mut control_get, g);
             }
-            if transfers > 0 {
+            if amount > 0 {
                 moved.push(outcome.transferred as f64 / outcome.transfer_time.as_secs_f64());
             }
         }
         let throughput = if moved.is_empty() {
             "none".to_owned()
+        } else if config.mode == lat::Mode::Transactions {
+            format!("{}/s", rate(Spread::of(&moved).median))
         } else {
             per_second(Spread::of(&moved).median)
         };
-        let mut probes = vec![("PING", &ping), ("GET", &get)];
-        if args.control.is_some() {
-            probes.push(("PING, idle server", &control_ping));
-            probes.push(("GET, idle server", &control_get));
+        let mut rows = vec![("PING", &ping), ("GET", &get)];
+        if probes.control.is_some() {
+            rows.push(("PING, idle server", &control_ping));
+            rows.push(("GET, idle server", &control_get));
         }
-        for (name, probe) in probes {
+        for (name, probe) in rows {
             let [p50, p99, p999] = percentiles(&probe.sent);
             table.row([
-                transfers.to_string(),
+                amount.to_string(),
                 throughput.clone(),
                 name.to_owned(),
                 p50,
@@ -485,29 +638,7 @@ pub async fn run_latency(target: &Target, args: &LatencyArgs, label: &str) -> io
             ]);
         }
     }
-    let mode = match args.mode {
-        lat::Mode::Upload => "uploads",
-        lat::Mode::Download => "downloads",
-        lat::Mode::Both => "uploads and downloads, in turn,",
-    };
-    Ok(format!(
-        "### Small commands during large transfers: {label}\n\nEach transfer connection \
-         {mode} {} values back to back. {} probe connections each send a PING or a GET of a \
-         64-byte value every {}, for {} a run, {repeat} runs put together. Latency is from when \
-         a probe was sent; \"from due\" is from when it was due, which is later when the probe \
-         before it on its connection was still waiting.{}\n\n{}",
-        size(args.size),
-        args.probes,
-        human_duration(args.interval),
-        human_duration(args.duration),
-        if args.control.is_some() {
-            " The idle server is a second server, with nothing else to do, probed at the same \
-             time: what its probes see is what the transfers cost the machine itself."
-        } else {
-            ""
-        },
-        table.render()
-    ))
+    Ok(table.render())
 }
 
 pub async fn run_blobs(target: &Target, args: &BlobsArgs, label: &str) -> io::Result<String> {
@@ -522,7 +653,7 @@ pub async fn run_blobs(target: &Target, args: &BlobsArgs, label: &str) -> io::Re
     };
     progress("blobs: writing");
     let outcome = blobs::run(target, &config).await?;
-    let mut timeline = Table::new(["t", "written", "keys", "used_memory", "resident"]);
+    let mut timeline = Table::new(["t", "written", "keys", "used_memory", "process memory"]);
     let show = |bytes: Option<u64>| bytes.map_or_else(|| "-".to_owned(), size);
     for sample in &outcome.samples {
         timeline.row([
@@ -587,7 +718,7 @@ mod tests {
             [small::Op::Set, small::Op::Get, small::Op::Mixed]
         );
         assert_eq!(small.conns, [1, 16, 64, 256]);
-        assert_eq!(small.pipeline, [1, 16]);
+        assert_eq!(small.pipeline, [1, 16, 64]);
         assert_eq!(small.size, 64);
         assert_eq!(small.duration, Duration::from_secs(5));
 
@@ -650,7 +781,7 @@ mod tests {
 
     #[test]
     fn the_suite_overrides_only_what_it_says() {
-        let (small, large, latency, blobs) = suite(&SuiteArgs {
+        let (small, large, latency, transactions, blobs) = suite(&SuiteArgs {
             quick: false,
             sizes: Some(vec![1 << 20, 64 << 20]),
             repeat: Some(5),
@@ -665,6 +796,8 @@ mod tests {
         assert_eq!(latency.repeat, 5);
         assert_eq!(blobs.pid, Some(42));
         assert_eq!(latency.control.as_deref(), Some("127.0.0.1:6380"));
+        assert_eq!(transactions.control.as_deref(), Some("127.0.0.1:6380"));
+        assert_eq!(transactions.repeat, 5);
         let (small, ..) = suite(&SuiteArgs {
             quick: true,
             sizes: None,

@@ -29,7 +29,9 @@ const GROUPS: &[(&str, &str)] = &[
 
 /// A file of the repository's, by its path from the root.
 fn repository_file(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path)
 }
 
 /// Writes `expected` to `path` when asked to regenerate, and otherwise fails if it's not what

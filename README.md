@@ -81,11 +81,18 @@ With Rust installed (the toolchain is pinned in `rust-toolchain.toml`, which `ru
 
 ```sh
 cargo build --release -p vapor-server
-./target/release/vapor
+MIMALLOC_PURGE_DELAY=0 ./target/release/vapor
 ```
 
 It listens on `127.0.0.1:6379` by default, logs to standard error, and stops cleanly on
 `SIGTERM` or `SIGINT`. `vapor --help` lists the flags.
+
+**Set `MIMALLOC_PURGE_DELAY=0`** wherever you run the binary outside the image (the image sets
+it). vapor uses the mimalloc allocator, which by default gives freed memory back to the system
+only after a delay and only when a later allocation or free gets round to it, so a server that
+goes quiet after a burst keeps its peak memory. With the variable set to 0, memory a removed value
+held goes back as soon as it's freed. The server logs a notice at startup when it isn't set.
+[docs/benchmarks.md](docs/benchmarks.md#what-giving-memory-back-costs) has what it costs.
 
 ## Connecting
 
@@ -110,15 +117,31 @@ Each setting is a flag, and can also be given as an environment variable. The na
 Redis's.
 
 <!-- The configuration table is generated from config.rs: see crates/vapor-server/tests/it/docs.rs. -->
+| Flag | Variable | Default | |
+|---|---|---|---|
+| `--bind` | `VAPOR_BIND` | `127.0.0.1` | The address to listen on. |
+| `--port` | `VAPOR_PORT` | `6379` | The port to listen on. |
+| `--requirepass` | `VAPOR_REQUIREPASS` | none | Require clients to authenticate with this password (AUTH &lt;password&gt;). |
+| `--maxmemory` | `VAPOR_MAXMEMORY` | `0` | The most memory to use for data, e.g. 512mb or 4gb. 0 is no limit. |
+| `--maxmemory-policy` | `VAPOR_MAXMEMORY_POLICY` | `noeviction` | What to drop when a write doesn't fit under maxmemory: noeviction, allkeys-lru, volatile-lru, allkeys-random, volatile-random or volatile-ttl. |
+| `--maxmemory-samples` | `VAPOR_MAXMEMORY_SAMPLES` | `5` | How many keys the LRU policies look at for each key they evict, from 1 to 64. |
+| `--databases` | `VAPOR_DATABASES` | `16` | How many numbered databases SELECT can reach. |
+| `--hz` | `VAPOR_HZ` | `10` | How many times a second expired keys are swept. |
+| `--timeout` | `VAPOR_TIMEOUT` | `0` | Close a connection after it has been idle for this many seconds. 0 is never. |
+| `--tcp-keepalive` | `VAPOR_TCP_KEEPALIVE` | `300` | Seconds between TCP keepalive probes on idle connections. 0 turns them off. |
+| `--maxclients` | `VAPOR_MAXCLIENTS` | `10000` | The most clients connected at once. |
+| `--proto-max-bulk-len` | `VAPOR_PROTO_MAX_BULK_LEN` | `0` | The longest argument accepted, e.g. 512mb. 0 is no limit. |
+| `--loglevel` | `VAPOR_LOGLEVEL` | `notice` | How much to log: debug, verbose, notice or warning. |
 <!-- End of the generated configuration table. -->
 
 - Memory sizes are read as Redis reads them: `k`, `m` and `g` are powers of 1000, and `kb`,
   `mb` and `gb` powers of 1024, in any case.
-- The Docker image sets `VAPOR_BIND=0.0.0.0`.
+- The Docker image sets `VAPOR_BIND=0.0.0.0`, and `MIMALLOC_PURGE_DELAY=0` (see
+  [From source](#from-source)).
 - A setting that makes no sense (`--hz 0`, a policy vapor doesn't have) stops the server at
   startup with an error.
-- `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `requirepass`, `timeout` and
-  `proto-max-bulk-len` while the server runs. The others are read once at startup, and
+- `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `requirepass`,
+  `timeout` and `proto-max-bulk-len` while the server runs. The others are read once at startup, and
   `CONFIG SET` refuses them as Redis refuses a setting it can't change. `CONFIG GET` answers for
   all of them.
 - `vapor --healthcheck` checks the server that the same flags and variables describe: it exits 0
@@ -145,7 +168,8 @@ make room, depending on `--maxmemory-policy`.
 
 What counts against the limit is what `used_memory` in `INFO memory` reports, which is vapor's
 own count, not Redis's estimate: every value's chunks by the size of their allocations, every key
-and 288 bytes for its bookkeeping, and the full size of each value still being uploaded. A value
+and 240 bytes for its bookkeeping (288 while it has an expiry), and the full size of each value
+still being uploaded. On Linux, `used_memory_rss` beside it is the process's resident memory. A value
 that's been deleted while a client is still downloading it stays counted until the download is
 done, because it's still in memory.
 
@@ -169,9 +193,17 @@ policy, then evicts by the policy, and if that's still not enough, refuses the w
 | `allkeys-random`, `volatile-random` | A random key. |
 | `volatile-ttl` | The key that expires soonest. |
 
-The `volatile-*` policies only consider keys with an expiry. Redis's LFU policies aren't
-implemented, and are refused. Replacing a value needs room for the new one while the old one
-still exists: the old value stays readable until the new one has fully arrived.
+The `volatile-*` policies only consider keys with an expiry. The LRU policies look at
+`maxmemory-samples` keys (5 by default) for each they evict, as Redis's do. Redis's LFU policies
+aren't implemented, and are refused. A value that a client is still downloading, or that two
+keys share after a `COPY`, isn't evicted, since evicting it would free nothing; when nothing else
+is left, the write fails with `OOM`.
+
+Replacing a value needs room for the new one while the old one still exists: the old value stays
+readable until the new one has fully arrived. A `maxmemory` lowered with `CONFIG SET` below what's
+held is acted on before the reply, and the server also makes room ten times a second while it's
+over its limit. `INFO stats` has `evicted_keys`, and Redis's `total_eviction_exceeded_time` and
+`current_eviction_exceeded_time`.
 
 ## Large values
 
@@ -220,8 +252,8 @@ These are deliberate. Anything else that differs is a bug.
 - **Strings only.** The commands of other types are unknown commands.
 - **Values can pass 512 MB.** `proto-max-bulk-len` defaults to no limit (0), and `APPEND` and
   `SETRANGE` have no ceiling of their own.
-- **Commands from different connections run in parallel.** Each command, and each transaction,
-  is still atomic.
+- **Commands from different connections run in parallel.** Each command is still atomic, and
+  so is each transaction: while `EXEC` runs, every other command waits, as in Redis.
 - **A download is a snapshot.** A client reading a value gets the bytes it had when the command
   ran, even if the key changes meanwhile.
 - **Expired keys are removed in deadline order**, all of them before anything is evicted.
@@ -234,6 +266,15 @@ These are deliberate. Anything else that differs is a bug.
   `CLIENT` have fewer subcommands. `COMMAND DOCS` has no `arguments`.
 - **`HELLO` and `INFO` say Redis 7.4.0.**
 - **No LFU eviction.** `allkeys-lfu` and `volatile-lfu` are refused.
+- **A value being downloaded, or shared by a `COPY`, isn't evicted.** Where nothing else is left,
+  a write fails with `OOM` where Redis would evict those keys.
+- **Only commands that add data make room.** Redis evicts before every command while it's over
+  its limit; vapor before a command that adds data, before a large value is read, in
+  `CONFIG SET maxmemory`, and ten times a second.
+- **Queued commands aren't counted in `used_memory`**, except their large values, which are
+  already in the store's chunks. Redis counts a transaction's queue as client memory.
+- **After `FLUSHDB` or `FLUSHALL` changes a watched key**, `CLIENT LIST` shows `watch=0`, where
+  Redis keeps counting the watched keys. Whether `EXEC` runs is the same.
 - **`SETRANGE` far past the end is refused with `OOM`** when the gap doesn't fit under
   `maxmemory`, where Redis allocates it anyway.
 - **`INCRBYFLOAT` answers as Redis on x86-64 does**, on every platform.

@@ -39,6 +39,9 @@ pub enum Mode {
     Download,
     /// Upload, then download, over and over.
     Both,
+    /// Not transfers: `MULTI`, `SET`s of 64-byte values, `EXEC`, over and over, sent at once.
+    /// `EXEC` shuts every other command out while it runs, in vapor as in Redis.
+    Transactions,
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +51,8 @@ pub struct Config {
     /// Connections transferring at once. 0 measures the probes alone, for a baseline.
     pub transfers: usize,
     pub mode: Mode,
+    /// `SET`s in each transaction, for [`Mode::Transactions`].
+    pub transaction_len: usize,
     /// Probe connections.
     pub probes: usize,
     /// How often each probe sends a command.
@@ -73,7 +78,7 @@ pub struct Outcome {
     pub get: Probe,
     /// The probes of the control server, if there was one: `PING` and `GET`.
     pub control: Option<(Probe, Probe)>,
-    /// Bytes of value the transfers moved, and over how long.
+    /// Bytes of value the transfers moved, or transactions run, and over how long.
     pub transferred: u64,
     pub transfer_time: Duration,
 }
@@ -109,9 +114,24 @@ pub async fn run(target: &Target, config: &Config) -> io::Result<Outcome> {
             let began = Instant::now();
             let mut bytes = 0;
             let mut round = 0u64;
+            let value = [b't'; 64];
             while !stop.load(Ordering::Relaxed) {
+                if config.mode == Mode::Transactions {
+                    conn.queue(&["MULTI"]);
+                    for j in 0..config.transaction_len {
+                        let key = format!("{key}:{j}");
+                        conn.queue(&[&b"SET"[..], key.as_bytes(), &value]);
+                    }
+                    conn.queue(&["EXEC"]);
+                    conn.flush().await?;
+                    for _ in 0..config.transaction_len + 2 {
+                        conn.reply().await?;
+                    }
+                    bytes += 1;
+                    continue;
+                }
                 let upload = match config.mode {
-                    Mode::Upload => true,
+                    Mode::Upload | Mode::Transactions => true,
                     Mode::Download => false,
                     Mode::Both => round.is_multiple_of(2),
                 };
@@ -166,7 +186,13 @@ pub async fn run(target: &Target, config: &Config) -> io::Result<Outcome> {
         transfer_time = transfer_time.max(elapsed);
     }
     let mut del = vec!["DEL".to_owned(), PROBE_KEY.to_owned()];
-    del.extend(keys);
+    if config.mode == Mode::Transactions {
+        for key in &keys {
+            del.extend((0..config.transaction_len).map(|j| format!("{key}:{j}")));
+        }
+    } else {
+        del.extend(keys);
+    }
     setup.command(&del).await?;
     if let Some(mut conn) = control_setup {
         conn.command(&["DEL", PROBE_KEY]).await?;
