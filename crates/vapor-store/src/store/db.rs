@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use super::guard::{Guard, Locks};
 use super::key::Key;
-use super::shard::{self, Bin, Cause, Garbage, KEY_OVERHEAD, Locked, Slot, is_due};
+use super::shard::{self, Bin, Cause, Garbage, Locked, Slot, is_due, key_overhead};
 use super::watch::Flag;
 use super::{Core, StoreStats, Value, gate};
 
@@ -333,8 +333,10 @@ impl Db {
         let mut counted = 0;
         for shard in &shards {
             len += shard.entries.len();
-            let keys = shard.entries.keys();
-            counted += keys.map(|key| key.len() as u64 + KEY_OVERHEAD).sum::<u64>();
+            let keys = shard.entries.iter();
+            counted += keys
+                .map(|(key, entry)| key_overhead(key.len(), entry.expires_at.is_some()))
+                .sum::<u64>();
         }
         self.core.memory.uncount(counted);
         FlushedKeys { shards, len }
@@ -506,7 +508,8 @@ impl Db {
                     self.shard_of(self.hash(key.bytes()))
                 );
                 assert_eq!(key.hashed(), self.hash(key.bytes()));
-                counted += key.len() as u64 + KEY_OVERHEAD + entry.value.memory_usage();
+                counted += key_overhead(key.len(), entry.expires_at.is_some())
+                    + entry.value.memory_usage();
             }
         }
         counted

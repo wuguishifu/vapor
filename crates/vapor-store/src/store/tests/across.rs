@@ -48,12 +48,13 @@ fn a_pair_of_guards_reaches_a_key_in_each_database() {
         Some((vec![7; 20], Some(START + 50)))
     );
     // The copy shares the original's chunks: what's counted for it is its key, and the old
-    // value it replaced is gone. (`Store::check` would count the shared chunks twice.)
-    assert_eq!(store.memory().used(), before - 3);
+    // value it replaced is gone, and it has an expiry now. (`Store::check` would count the
+    // shared chunks twice.)
+    assert_eq!(store.memory().used(), before - 3 + DEADLINE_OVERHEAD);
 
     // And when one of them goes, the other still holds the chunks.
     assert!(store.db(0).lock(&[b"from"]).remove(b"from"));
-    assert_eq!(store.memory().used(), counted(2, 20));
+    assert_eq!(store.memory().used(), expiring(2, 20));
     store.check();
 }
 

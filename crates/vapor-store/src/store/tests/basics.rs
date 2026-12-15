@@ -166,7 +166,7 @@ fn removing_and_taking() {
     );
     assert_eq!(db.len(), 1);
     assert_eq!(db.expires_len(), 1);
-    assert_eq!(store.memory().used(), counted(1, 6));
+    assert_eq!(store.memory().used(), expiring(1, 6));
     store.check();
 }
 
@@ -466,7 +466,7 @@ mod one_guard_at_a_time {
     }
 
     #[test]
-    #[should_panic(expected = "Store::sweep_expired on a thread that holds a guard")]
+    #[should_panic(expected = "Store::reserve on a thread that holds a guard")]
     fn making_room() {
         let (store, _clock) = store_with(StoreConfig {
             maxmemory: 10,
@@ -474,6 +474,22 @@ mod one_guard_at_a_time {
         });
         let _guard = store.db(0).lock(&[b"a"]);
         let _ = store.reserve(11);
+    }
+
+    #[test]
+    #[should_panic(expected = "Store::reserve on a thread that holds a guard")]
+    fn reserving_even_with_room_to_spare() {
+        let (store, _clock) = store(4);
+        let _guard = store.db(0).lock(&[b"a"]);
+        let _ = store.reserve(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Store::ensure_memory on a thread that holds a guard")]
+    fn checking_the_limit() {
+        let (store, _clock) = store(4);
+        let _guard = store.db(0).lock(&[b"a"]);
+        let _ = store.ensure_memory();
     }
 
     #[test]
@@ -570,7 +586,7 @@ fn what_a_guard_removes_is_freed_after_its_locks_are_released() {
     set(db, b"late", value(&store, &[3; 40]), Expiry::At(START));
     assert_eq!(
         store.memory().used(),
-        counted(4, 20) + counted(4, 30) + counted(4, 40)
+        counted(4, 20) + counted(4, 30) + expiring(4, 40)
     );
 
     let (probe, seen) = Probe::new(&store);
@@ -803,10 +819,9 @@ fn an_evicted_key_is_removed_and_counted() {
     let (store, _clock) = store(4);
     let db = store.db(0);
     set(db, b"key", value(&store, &[1; 20]), Expiry::At(START + 5));
-    let mut guard = db.lock(&[b"key"]);
-    assert!(guard.evict(b"key"));
-    assert!(!guard.evict(b"key"));
-    drop(guard);
+    store.set_maxmemory_policy(EvictionPolicy::VolatileTtl);
+    store.memory().set_limit(1);
+    assert!(store.ensure_memory().is_ok());
     assert_eq!(db.len(), 0);
     assert_eq!(db.expires_len(), 0);
     assert_eq!(store.memory().used(), 0);

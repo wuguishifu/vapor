@@ -295,7 +295,7 @@ pub(crate) fn unix_time() -> Duration {
 }
 
 /// What the server does on a timer, `hz` times a second, until it stops: removes the keys whose
-/// time has come, and measures the rate of commands.
+/// time has come, makes room if the store is over its limit, and measures the rate of commands.
 async fn timer(shared: Arc<Shared>) {
     let mut ticks = tokio::time::interval(Duration::from_secs(1) / shared.config.hz.max(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -309,8 +309,17 @@ async fn timer(shared: Arc<Shared>) {
         // has expired may be gigabytes. The sweep takes the store's gate itself, a batch at
         // a time. It's waited for, so there's never more than one, and a sweep that takes
         // longer than a tick just makes the next one late.
+        //
+        // A store over its limit (after `CONFIG SET maxmemory`, or small writes that passed
+        // it) is brought back under by evicting, as Redis's own timer does, so it doesn't wait
+        // for the next write to find out. `ensure_memory` also notes how long it has been over,
+        // for `INFO`.
         let store = Arc::clone(&shared.store);
-        let sweep = tokio::task::spawn_blocking(move || store.sweep_expired());
+        let sweep = tokio::task::spawn_blocking(move || {
+            let removed = store.sweep_expired();
+            let _ = store.ensure_memory();
+            removed
+        });
         match sweep.await {
             Ok(0) => {}
             Ok(removed) => trace!(removed, "removed expired keys"),

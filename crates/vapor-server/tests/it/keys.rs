@@ -965,9 +965,13 @@ async fn memory_usage() {
     d.same("MEMORY USAGE missing").await;
     d.same_by("MEMORY USAGE k", kind).await;
 
-    // What vapor counts: the key, its bookkeeping and its value.
+    // What vapor counts: the key, its bookkeeping and its value. It has no expiry, so nothing
+    // is counted for a place in the deadline index.
     let usage = d.vapor.cmd("MEMORY USAGE k").await.int();
-    assert_eq!(usage, 1 + 288 + 5);
+    assert_eq!(usage, 1 + 240 + 5);
+    d.vapor.cmd("EXPIRE k 100").await;
+    let usage = d.vapor.cmd("MEMORY USAGE k").await.int();
+    assert_eq!(usage, 1 + 240 + 48 + 5);
 }
 
 // What each command counts and marks.

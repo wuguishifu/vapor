@@ -57,6 +57,10 @@ pub struct Config {
     )]
     pub maxmemory_policy: EvictionPolicy,
 
+    /// How many keys the LRU policies look at for each key they evict, from 1 to 64
+    #[arg(long, env = "VAPOR_MAXMEMORY_SAMPLES", default_value_t = vapor_store::DEFAULT_SAMPLES, value_parser = parse_samples)]
+    pub maxmemory_samples: usize,
+
     /// How many numbered databases SELECT can reach
     #[arg(long, env = "VAPOR_DATABASES", default_value_t = 16, value_parser = parse_databases)]
     pub databases: usize,
@@ -112,6 +116,7 @@ impl Default for Config {
             requirepass: None,
             maxmemory: 0,
             maxmemory_policy: EvictionPolicy::NoEviction,
+            maxmemory_samples: vapor_store::DEFAULT_SAMPLES,
             databases: 16,
             hz: 10,
             timeout: 0,
@@ -144,6 +149,7 @@ impl Config {
             chunk_size: self.tuning.chunk_size,
             maxmemory: self.maxmemory,
             maxmemory_policy: self.maxmemory_policy,
+            maxmemory_samples: self.maxmemory_samples,
             ..StoreConfig::default()
         }
     }
@@ -257,6 +263,16 @@ fn parse_proto_max_bulk_len(text: &str) -> Result<u64, String> {
         len if (MIN_PROTO_MAX_BULK_LEN..=MAX_PROTO_MAX_BULK_LEN).contains(&len) => Ok(len),
         _ => Err(format!(
             "must be 0 or between {MIN_PROTO_MAX_BULK_LEN} and {MAX_PROTO_MAX_BULK_LEN}"
+        )),
+    }
+}
+
+fn parse_samples(text: &str) -> Result<usize, String> {
+    match usize::from_str(text) {
+        Ok(samples) if (1..=vapor_store::MAX_SAMPLES).contains(&samples) => Ok(samples),
+        _ => Err(format!(
+            "must be between 1 and {}",
+            vapor_store::MAX_SAMPLES
         )),
     }
 }
@@ -428,6 +444,8 @@ mod tests {
             "4gb",
             "--maxmemory-policy",
             "allkeys-lru",
+            "--maxmemory-samples",
+            "10",
             "--databases",
             "4",
             "--hz",
@@ -452,6 +470,7 @@ mod tests {
                 requirepass: Some("sekrit".to_owned()),
                 maxmemory: 4 << 30,
                 maxmemory_policy: EvictionPolicy::AllKeysLru,
+                maxmemory_samples: 10,
                 databases: 4,
                 hz: 50,
                 timeout: 30,
@@ -473,6 +492,8 @@ mod tests {
             ["--maxmemory", "1.5gb"],
             ["--maxmemory-policy", "allkeys-lfu"],
             ["--maxmemory-policy", "sometimes"],
+            ["--maxmemory-samples", "0"],
+            ["--maxmemory-samples", "65"],
             ["--databases", "0"],
             ["--hz", "0"],
             ["--maxclients", "0"],

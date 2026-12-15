@@ -338,8 +338,9 @@ impl Connection {
             return Err(Refusal::NotAValue);
         }
         // Counted before its first byte is read. If there's no room the store makes what it
-        // can first, by dropping the keys that have expired. This is between commands, so no
-        // guard or gate is held, and nothing is awaited while the store works.
+        // can first, by dropping the keys that have expired and then evicting by the policy.
+        // This is between commands, so no guard or gate is held, and nothing is awaited while
+        // the store works.
         self.server
             .store
             .reserve(len)

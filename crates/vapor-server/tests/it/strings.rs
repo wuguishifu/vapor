@@ -1183,7 +1183,7 @@ async fn memory_comes_back_when_values_are_overwritten_and_removed() {
         client.cmd(with_value(&["SETEX", "e", "100"], &value)).await;
         // A small value in place of a long one: what's counted is the key and the small value.
         client.cmd("SET a xy").await;
-        let expected = 1 + 288 + 2;
+        let expected = 1 + 240 + 2;
         let a_alone = {
             let mut guard = server.store.db(0).lock(&[b"a"]);
             guard.inspect(b"a").unwrap().memory_usage()
