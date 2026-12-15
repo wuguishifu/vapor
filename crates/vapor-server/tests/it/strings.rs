@@ -879,9 +879,9 @@ async fn no_touch_reads_leave_idle_times_alone() {
     );
 }
 
-/// Whether a command counts as a change to a key for `WATCH`, as Redis 7.4 has it. `EXEC`
-/// arrives with the transactions; until then this asks the store's watcher, which is what
-/// `EXEC` will ask.
+/// Whether a command counts as a change to a key for `WATCH`, as Redis 7.4 has it. This asks
+/// the store's watcher, which is what `EXEC` asks; `transactions.rs` checks the same through
+/// `EXEC`, from another connection, against Redis.
 #[tokio::test]
 async fn which_commands_count_as_changes_for_watch() {
     let server = TestServer::default().await;

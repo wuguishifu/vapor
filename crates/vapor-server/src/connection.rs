@@ -50,15 +50,6 @@ pub(crate) struct Connection {
     refusal: Option<Refusal>,
     /// The values in the reply being written that are too long to copy into `write_buf`.
     streamed: Vec<Streamed>,
-    /// The commands this connection has run, for `INFO`. Kept here and copied to `entry`,
-    /// which other connections read. Bytes read and written are counted in `entry` directly.
-    counts: Counts,
-}
-
-#[derive(Default)]
-struct Counts {
-    commands: u64,
-    error_replies: u64,
 }
 
 /// How a connection came to its end.
@@ -102,7 +93,6 @@ impl Connection {
             expected: 0,
             refusal: None,
             streamed: Vec::new(),
-            counts: Counts::default(),
             server,
         };
         connection.decoder.set_limits(connection.limits());
@@ -124,7 +114,6 @@ impl Connection {
             }
             Err(error) => debug!(id, %error, "connection lost"),
         }
-        self.publish_counts();
     }
 
     async fn serve(&mut self) -> io::Result<End> {
@@ -140,7 +129,7 @@ impl Connection {
                         // the connection is closed: there's no telling where the next command
                         // starts.
                         error.write_reply(&mut self.write_buf);
-                        self.counts.error_replies += 1;
+                        self.entry.count_error_reply();
                         self.flush().await?;
                         return Ok(End::Closed);
                     }
@@ -215,13 +204,11 @@ impl Connection {
         self.expected = 0;
 
         // The handler runs here, start to finish, with no await: whatever locks it takes are
-        // released before anything is written.
+        // released before anything is written. Dispatch counts the command and its errors for
+        // `INFO` as Redis does, which isn't one of each per command that arrives: a refused
+        // command isn't counted as run, and `EXEC` counts each command it runs.
         let reply = dispatch::dispatch(&self.server, &mut self.client, &args, refusal);
 
-        self.counts.commands += 1;
-        if reply.is_error() {
-            self.counts.error_replies += 1;
-        }
         reply::encode_reply(
             reply,
             self.client.protocol(),
@@ -241,8 +228,6 @@ impl Connection {
         // The command may have changed what the next one is allowed to be: AUTH lifts the
         // limits on an unauthenticated connection, and CONFIG SET can change them for all.
         self.refresh_limits();
-        // So that `INFO` counts every command before the one that asks.
-        self.publish_counts();
         Ok(())
     }
 
@@ -420,7 +405,6 @@ impl Connection {
                 self.write_buf = BytesMut::new();
             }
         }
-        self.publish_counts();
         Ok(())
     }
 
@@ -458,16 +442,6 @@ impl Connection {
         }
         self.write_buf.advance(written);
         Ok(())
-    }
-
-    fn publish_counts(&self) {
-        let entry = &self.entry;
-        entry
-            .commands
-            .store(self.counts.commands, Ordering::Relaxed);
-        entry
-            .error_replies
-            .store(self.counts.error_replies, Ordering::Relaxed);
     }
 }
 

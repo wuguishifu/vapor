@@ -128,9 +128,19 @@ impl Watcher {
     }
 
     /// Whether it has been told of a change. Unlike [`is_dirty`](Watcher::is_dirty), this
-    /// doesn't look at the clock.
-    pub(super) fn is_told(&self) -> bool {
+    /// doesn't look at the clock, so a key whose deadline has passed and that nothing has
+    /// removed yet doesn't count. That's Redis's `CLIENT_DIRTY_CAS`, which `CLIENT LIST` shows
+    /// and which stops a transaction from keeping the commands it queues.
+    pub fn is_told(&self) -> bool {
         self.flag.is_set()
+    }
+
+    /// A handle that says whether this watcher has been told of a change, for whatever needs to
+    /// know from another thread: `CLIENT LIST`, run by another connection, shows it.
+    pub fn signal(&self) -> WatchSignal {
+        WatchSignal {
+            flag: Arc::clone(&self.flag),
+        }
     }
 
     /// Registers the watcher for `key` of database `db` in `table`, which is the table of the
@@ -173,6 +183,28 @@ impl fmt::Debug for Watcher {
             .field("keys", &self.keys.len())
             .field("told", &self.flag.is_set())
             .finish_non_exhaustive()
+    }
+}
+
+/// Whether a [`Watcher`] has been told of a change, as [`Watcher::is_told`] says, readable
+/// without the watcher. It keeps nothing registered: it outlives its watcher harmlessly, saying
+/// what the watcher last knew.
+#[derive(Clone)]
+pub struct WatchSignal {
+    flag: Arc<Flag>,
+}
+
+impl WatchSignal {
+    pub fn is_told(&self) -> bool {
+        self.flag.is_set()
+    }
+}
+
+impl fmt::Debug for WatchSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WatchSignal")
+            .field("told", &self.is_told())
+            .finish()
     }
 }
 

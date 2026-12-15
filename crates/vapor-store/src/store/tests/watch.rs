@@ -429,3 +429,35 @@ fn a_watcher_of_a_store_that_is_gone_is_refused_by_the_next() {
     let (next, _other_clock) = store(1);
     next.db(0).lock(&[b"key"]).watch(b"key", &mut watcher);
 }
+
+#[test]
+fn a_signal_says_what_its_watcher_was_told_from_anywhere() {
+    let (store, clock) = store(4);
+    set(
+        store.db(0),
+        b"key",
+        value(&store, b"v"),
+        Expiry::At(START + 10),
+    );
+    let watcher = watching(&store, b"key");
+    let signal = watcher.signal();
+    assert!(!signal.is_told());
+
+    // A deadline that has passed makes the watcher dirty, but nothing has told it yet: that
+    // takes the key's removal, as Redis's flag waits for the key to be deleted.
+    clock.advance(11);
+    assert!(watcher.is_dirty());
+    assert!(!signal.is_told());
+    store.sweep_expired();
+    assert!(watcher.is_told());
+
+    let reader = std::thread::spawn(move || signal.is_told());
+    assert!(reader.join().unwrap());
+    // It registers nothing, so the watcher still leaves nothing behind.
+    let other = watching(&store, b"other");
+    let kept = other.signal();
+    drop(other);
+    assert!(!kept.is_told());
+    drop(watcher);
+    assert_eq!(store.db(0).watched_len(), 0);
+}

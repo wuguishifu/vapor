@@ -48,6 +48,10 @@ pub enum Reply {
     },
     /// No reply at all. `SHUTDOWN` closes the connection without answering.
     Nothing,
+    /// A reply written in this protocol, whatever the connection's is when it's written. Inside
+    /// `EXEC`, a `HELLO` changes the protocol part way through the array, and Redis writes each
+    /// reply in the protocol of its moment.
+    InProtocol(Protocol, Box<Reply>),
 }
 
 impl Reply {
@@ -259,6 +263,9 @@ pub(crate) fn encode_reply(
         Reply::BigNumber(digits) => encode::big_number(out, &digits, protocol),
         Reply::Verbatim { format, text } => encode::verbatim_string(out, format, &text, protocol),
         Reply::Nothing => {}
+        Reply::InProtocol(protocol, reply) => {
+            encode_reply(*reply, protocol, inline_blob_max, out, streamed);
+        }
     }
 }
 
@@ -285,6 +292,22 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&encoded(reply(), Protocol::Resp3)),
             resp3
+        );
+    }
+
+    #[test]
+    fn a_reply_can_be_written_in_a_protocol_of_its_own() {
+        let inner = |protocol| Reply::InProtocol(protocol, Box::new(Reply::Null));
+        check(
+            || {
+                Reply::Array(vec![
+                    Reply::Null,
+                    inner(Protocol::Resp3),
+                    inner(Protocol::Resp2),
+                ])
+            },
+            "*3\r\n$-1\r\n_\r\n$-1\r\n",
+            "*3\r\n_\r\n_\r\n$-1\r\n",
         );
     }
 

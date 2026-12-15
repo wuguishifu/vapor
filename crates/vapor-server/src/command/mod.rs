@@ -49,7 +49,7 @@ mod connection;
 mod keys;
 mod server;
 mod strings;
-mod transactions;
+pub(crate) mod transactions;
 
 pub use arg::{Arg, Options, key_slices, parse_float, parse_int};
 pub use context::Context;

@@ -3,6 +3,7 @@
 
 use crate::client::Client;
 use crate::command::registry::{self, Lookup};
+use crate::command::transactions;
 use crate::command::{Arg, CommandSpec, Context, Flags};
 use crate::reply::Reply;
 use crate::server::Shared;
@@ -30,11 +31,17 @@ pub(crate) fn dispatch(
     refusal: Option<Refusal>,
 ) -> Reply {
     // 1. Does the command exist?
-    match registry::lookup(args) {
+    let lookup = registry::lookup(args);
+    let found = match lookup {
+        Lookup::Found(spec) => Some(spec),
+        Lookup::UnknownCommand | Lookup::UnknownSubcommand(_) => None,
+    };
+    client.running(found);
+    match lookup {
         Lookup::Found(spec) => run(server, client, spec, args, refusal),
-        Lookup::UnknownCommand => reject(client, unknown_command(args)),
+        Lookup::UnknownCommand => reject(client, None, unknown_command(args)),
         Lookup::UnknownSubcommand(container) => {
-            reject(client, unknown_subcommand(container, &args[1]))
+            reject(client, None, unknown_subcommand(container, &args[1]))
         }
     }
 }
@@ -47,25 +54,30 @@ fn run(
     args: &[Arg],
     refusal: Option<Refusal>,
 ) -> Reply {
-    client.running(spec);
-
     // 2. Does it have the right number of arguments?
     if !spec.arity_allows(args.len()) {
-        return reject(client, Reply::wrong_arity(spec.name));
+        return reject(client, Some(spec), Reply::wrong_arity(spec.name));
     }
 
-    // 3. May this connection run it?
+    // 3. May this connection run it? And may it run inside MULTI, if that's where it is?
     if server.auth_required(client) && !spec.flags.contains(Flags::NO_AUTH) {
-        return reject(client, Reply::no_auth());
+        return reject(client, Some(spec), Reply::no_auth());
+    }
+    if client.transaction.is_active() && spec.flags.contains(Flags::NO_MULTI) {
+        return reject(
+            client,
+            Some(spec),
+            Reply::error("ERR Command not allowed inside a transaction"),
+        );
     }
 
     // A large argument that was refused fails the command here: after the errors Redis would
     // give for the command itself, and before anything is done with its arguments.
     match refusal {
         None => {}
-        Some(Refusal::OutOfMemory) => return reject(client, Reply::out_of_memory()),
+        Some(Refusal::OutOfMemory) => return reject(client, Some(spec), Reply::out_of_memory()),
         Some(Refusal::NotAValue | Refusal::Moot) => {
-            return reject(client, Reply::argument_too_large());
+            return reject(client, Some(spec), Reply::argument_too_large());
         }
     }
 
@@ -74,59 +86,98 @@ fn run(
     //    makes what room it can first, which it can only do while its caller holds no guard:
     //    none is held here.
     //
-    //    Redis also refuses every command but EXEC, DISCARD, QUIT and RESET here while a
-    //    MULTI is being queued, since the queue itself takes memory: that comes with the
-    //    transactions.
-    if spec.flags.contains(Flags::DENY_OOM) && server.store.ensure_memory().is_err() {
-        return reject(client, Reply::out_of_memory());
+    //    EXEC counts as a command that adds data if one it would run does, as in Redis. Being
+    //    inside MULTI changes nothing else here: Redis 7.4 queues a command that doesn't add
+    //    data whatever the memory, though the queue takes some.
+    let adds_data = spec.flags.contains(Flags::DENY_OOM)
+        || (transactions::is_exec(spec) && client.transaction.deny_oom);
+    if adds_data && server.store.ensure_memory().is_err() {
+        return reject(client, Some(spec), Reply::out_of_memory());
     }
 
-    // 5. Inside MULTI, a command is queued rather than run. The transactions pull request
-    //    puts that here:
-    //
-    //        if client.transaction.is_active() && !runs_inside_multi(spec) {
-    //            if spec.flags.contains(Flags::NO_MULTI) { return reject(client, ...) }
-    //            client.transaction.queue.push(QueuedCommand { spec, args: detached(args) });
-    //            return Reply::simple("QUEUED");
-    //        }
-    //
-    //    EXEC, DISCARD, MULTI, WATCH, QUIT and RESET run inside one. Arguments are detached
-    //    (`Arg::detached`) so the queue doesn't hold the connection's read buffer. EXEC then
-    //    runs each queued command with `call`, under the store's exclusive gate.
+    // 5. Inside MULTI, a command is queued rather than run: all but the few that are about the
+    //    transaction itself or end the connection's state.
+    if client.transaction.is_active() && !transactions::runs_inside_multi(spec) {
+        transactions::queue(client, spec, args);
+        return Reply::simple("QUEUED");
+    }
 
-    // 6. Run it.
+    // 6. Run it. EXEC takes the store's gate exclusively and runs its commands through `call`,
+    //    so it's run here rather than through a handler, which would hold the gate shared.
+    if transactions::is_exec(spec) {
+        return transactions::exec(server, client);
+    }
     call(server, client, spec, args)
 }
 
-/// Calls a command's handler. Dispatch has made its checks by now.
+/// Calls a command's handler, and counts it for `INFO` as Redis counts a command it runs: as
+/// one command, and one error reply if that's what it answers. Dispatch has made its checks
+/// by now.
 pub(crate) fn call(
     server: &Shared,
     client: &mut Client,
     spec: &'static CommandSpec,
     args: &[Arg],
 ) -> Reply {
-    // Every command runs under the store's shared gate, which is what a transaction shuts
-    // out by taking it exclusively. A thread that holds the gate already gets this one for
-    // nothing, so EXEC, holding the exclusive gate, runs its commands through here too.
-    //
-    // The gate isn't `Send` and nothing here awaits: it's released when this returns, before
-    // any of the reply is written. That's also when what the handler removed is freed.
-    let _gate = server.store.shared();
-    let mut ctx = Context {
-        client,
-        server,
-        spec,
+    let reply = {
+        // Every command runs under the store's shared gate, which is what a transaction shuts
+        // out by taking it exclusively. A thread that holds the gate already gets this one for
+        // nothing, so EXEC, holding the exclusive gate, runs its commands through here too.
+        //
+        // The gate isn't `Send` and nothing here awaits: it's released at the end of this
+        // block, before any of the reply is written. That's also when what the handler
+        // removed is freed.
+        let _gate = server.store.shared();
+        let mut ctx = Context {
+            client,
+            server,
+            spec,
+        };
+        (spec.handler)(&mut ctx, args)
     };
-    (spec.handler)(&mut ctx, args)
+    // A queue that DISCARD or RESET let go of is freed with the gate released. (Inside EXEC
+    // the gate is still held, but no command there lets go of a queue: neither is queued.)
+    drop(client.transaction.retired.take());
+    client.entry().count_command();
+    if reply.is_error() {
+        client.entry().count_error_reply();
+    }
+    reply
 }
 
-/// Refuses a command before it runs. Inside MULTI that also dooms the transaction: Redis's
-/// EXEC fails with EXECABORT if any command couldn't be queued.
-fn reject(client: &mut Client, error: Reply) -> Reply {
+/// Refuses a command before it runs. It's counted as an error reply and not as a command run,
+/// as Redis counts it.
+///
+/// Inside MULTI that also dooms the transaction: Redis's EXEC fails with EXECABORT if any
+/// command couldn't be queued. EXEC refused itself ends the transaction there and then, and
+/// says why: Redis answers `EXECABORT Transaction discarded because of: <the error>`, even
+/// outside MULTI, and forgets the watched keys either way.
+fn reject(client: &mut Client, spec: Option<&CommandSpec>, error: Reply) -> Reply {
+    client.entry().count_error_reply();
+    if spec.is_some_and(transactions::is_exec) {
+        transactions::end(client);
+        return exec_abort(error);
+    }
     if client.transaction.is_active() {
         client.transaction.aborted = true;
     }
     error
+}
+
+/// EXEC's refusal: the error it would have had, after `EXECABORT`. Redis writes the errors it
+/// makes up on the spot without a code (`wrong number of arguments ...`) and keeps the code of
+/// the ones it has ready (`OOM ...`, `NOAUTH ...`), and the only code vapor's have that Redis's
+/// of the first kind lack is `ERR`.
+fn exec_abort(error: Reply) -> Reply {
+    let text: &[u8] = match &error {
+        Reply::Error(text) => text.as_bytes(),
+        Reply::ErrorBytes(text) => text,
+        _ => &[],
+    };
+    let reason = text.strip_prefix(b"ERR ").unwrap_or(text);
+    let mut message = b"EXECABORT Transaction discarded because of: ".to_vec();
+    message.extend_from_slice(reason);
+    Reply::error_bytes(message)
 }
 
 /// Redis's reply to a command it doesn't have:
@@ -175,6 +226,8 @@ pub(crate) fn c_string(bytes: &[u8], max: usize) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::time::Duration;
 
     use bytes::Bytes;
     use vapor_store::{Blob, Expiry, Value};
@@ -284,6 +337,118 @@ mod tests {
         assert_eq!(store.db(0).len(), 0);
         assert_eq!(store.memory().used(), 0);
         assert_eq!(store.stats().expired_keys, 1);
+    }
+
+    /// Runs a whole command through dispatch.
+    fn send(server: &Server, client: &mut Client, words: &[&[u8]]) -> Reply {
+        dispatch(server.shared(), client, &args(words), None)
+    }
+
+    fn simple(reply: Reply) -> String {
+        match reply {
+            Reply::Simple(text) | Reply::Error(text) => text.into_owned(),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_command_does_not_hold_the_read_buffer() {
+        let server = server(Config::default()).await;
+        let mut client = client();
+        assert_eq!(simple(send(&server, &mut client, &[b"MULTI"])), "OK");
+        let buffer = Bytes::from(b"SETkeyvalue".to_vec());
+        let command = [buffer.slice(0..3), buffer.slice(3..6), buffer.slice(6..)].map(Arg::Inline);
+        let reply = dispatch(server.shared(), &mut client, &command, None);
+        assert_eq!(simple(reply), "QUEUED");
+        let queued = &client.transaction.queue.as_ref().unwrap()[0];
+        assert_eq!(queued.spec.name, "set");
+        for (kept, sent) in queued.args.iter().zip(&command) {
+            assert_eq!(kept.bytes(), sent.bytes());
+            let inside = buffer.as_ptr_range().contains(&kept.bytes().as_ptr());
+            assert!(!inside, "a queued argument points into the read buffer");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discarded_queue_is_freed_once_the_gate_is_released() {
+        // In place of DISCARD, a command that lets go of the queue and says what's counted
+        // while it still holds the gate.
+        static LETS_GO: CommandSpec = CommandSpec::new("letsgo", 1, |ctx, _| {
+            ctx.client.transaction.clear();
+            Reply::Integer(ctx.memory().used() as i64)
+        });
+        let server = server(Config::default()).await;
+        let memory = Arc::clone(server.memory());
+        let mut client = client();
+        assert_eq!(simple(send(&server, &mut client, &[b"MULTI"])), "OK");
+        let value = Arg::Large(Blob::from_slice(&memory, &[7; 5000]));
+        let command = [args(&[b"SET", b"k"]), vec![value]].concat();
+        assert_eq!(
+            simple(dispatch(server.shared(), &mut client, &command, None)),
+            "QUEUED"
+        );
+        drop(command);
+        let queued = memory.used();
+        assert!(queued >= 5000);
+
+        let reply = call(server.shared(), &mut client, &LETS_GO, &args(&[b"letsgo"]));
+        assert!(matches!(reply, Reply::Integer(used) if used as u64 == queued));
+        assert_eq!(memory.used(), 0);
+        // DISCARD itself does the same.
+        assert_eq!(simple(send(&server, &mut client, &[b"MULTI"])), "OK");
+        let value = Arg::Large(Blob::from_slice(&memory, &[7; 5000]));
+        let command = [args(&[b"SET", b"k"]), vec![value]].concat();
+        dispatch(server.shared(), &mut client, &command, None);
+        drop(command);
+        assert!(memory.used() >= 5000);
+        assert_eq!(simple(send(&server, &mut client, &[b"DISCARD"])), "OK");
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn exec_waits_for_the_commands_running_and_lets_none_run_beside_it() {
+        static RELEASED: AtomicBool = AtomicBool::new(false);
+        // A command that says whether the other thread had let go of the gate when it ran, and
+        // whether the store's clock stood still while it slept.
+        static CHECKS: CommandSpec = CommandSpec::new("checks", 1, |ctx, _| {
+            let before = ctx.store().now_ms();
+            std::thread::sleep(Duration::from_millis(5));
+            let still = ctx.store().now_ms() == before;
+            Reply::Array(vec![
+                Reply::Boolean(RELEASED.load(AtomicOrdering::SeqCst)),
+                Reply::Boolean(still),
+            ])
+        });
+        let server = server(Config::default()).await;
+        let store = Arc::clone(server.store());
+        let (held, holding) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let gate = store.shared();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            RELEASED.store(true, AtomicOrdering::SeqCst);
+            drop(gate);
+        });
+        holding.recv().unwrap();
+
+        let mut client = client();
+        assert_eq!(simple(send(&server, &mut client, &[b"MULTI"])), "OK");
+        crate::command::transactions::queue(&mut client, &CHECKS, &args(&[b"checks"]));
+        let reply = send(&server, &mut client, &[b"EXEC"]);
+        other.join().unwrap();
+        let Reply::Array(replies) = reply else {
+            panic!("unexpected reply: {reply:?}");
+        };
+        let [Reply::Array(checks)] = &replies[..] else {
+            panic!("unexpected replies: {replies:?}");
+        };
+        assert!(matches!(
+            checks[..],
+            [Reply::Boolean(true), Reply::Boolean(true)]
+        ));
+        assert!(!client.transaction.is_active());
+        // And the gate was let go of.
+        drop(server.store().exclusive());
     }
 
     fn args(words: &[&[u8]]) -> Vec<Arg> {
