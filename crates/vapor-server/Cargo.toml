@@ -18,15 +18,20 @@ vapor-store.workspace = true
 
 bytes.workspace = true
 clap.workspace = true
+fastrand.workspace = true
+foldhash.workspace = true
 mimalloc.workspace = true
 parking_lot.workspace = true
-thiserror.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[dev-dependencies]
-proptest.workspace = true
+[[test]]
+# One test binary for every integration and differential test, so they share one oracle and one
+# copy of the harness. Each area is a module under tests/it.
+name = "it"
+path = "tests/it/main.rs"
 
 [lints]
 workspace = true

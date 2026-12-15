@@ -83,4 +83,9 @@ ENV VAPOR_BIND=0.0.0.0
 EXPOSE 6379
 # Not root. Numeric, because scratch has no /etc/passwd to look a name up in.
 USER 65532:65532
+# The image has no shell and no redis-cli, so the binary checks itself: it sends a PING to the
+# server this container runs, on the port and address that server was given, by flag or by
+# variable. A server that wants a password counts as healthy without the check knowing it.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s --retries=3 \
+    CMD ["/usr/local/bin/vapor", "--healthcheck"]
 ENTRYPOINT ["/usr/local/bin/vapor"]

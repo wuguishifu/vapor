@@ -23,6 +23,18 @@ jobs:
     name: Format, lint and test
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The oracle: the real Redis that the differential tests compare vapor's replies with. The
+    # tests empty it and change its settings, so it's this job's alone.
+    services:
+      redis:
+        image: redis:7.4
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -46,8 +58,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Without an oracle the differential tests skip themselves, which is right on a laptop
+      # with no Docker and wrong here: VAPOR_REQUIRE_ORACLE makes that a failure.
       - name: Test
         if: ${{ !cancelled() }}
+        env:
+          VAPOR_ORACLE_ADDR: 127.0.0.1:6379
+          VAPOR_REQUIRE_ORACLE: "1"
         run: cargo test --workspace --locked
 
   # The release workflow builds from the same Dockerfile, so a change that breaks it fails here
@@ -110,6 +127,36 @@ jobs:
             exit 1
           fi
           echo "Reports $REPORTED"
+
+      # The image's HEALTHCHECK runs the binary against the server beside it. Given a password,
+      # which the check doesn't need, and a port as an argument, which it has to find out. Then
+      # `docker stop`, which sends SIGTERM: the server has to exit by itself, with 0.
+      - name: Check health and shutdown
+        run: |
+          docker run --detach --name vapor-health --env VAPOR_REQUIREPASS=sekrit vapor:ci --port 7000
+          STATUS=starting
+          for _ in $(seq 1 60); do
+            STATUS=$(docker inspect --format '{{.State.Health.Status}}' vapor-health)
+            if [ "$STATUS" != starting ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ "$STATUS" != healthy ]; then
+            echo "::error::the container is \"$STATUS\", expected \"healthy\""
+            docker inspect --format '{{json .State.Health}}' vapor-health
+            docker logs vapor-health
+            exit 1
+          fi
+          echo "Healthy"
+          docker stop -t 10 vapor-health
+          docker logs vapor-health
+          CODE=$(docker inspect --format '{{.State.ExitCode}}' vapor-health)
+          if [ "$CODE" != 0 ]; then
+            echo "::error::the server exited with $CODE after SIGTERM, expected 0"
+            exit 1
+          fi
+          echo "Stopped cleanly"
 
   result:
     name: CI result

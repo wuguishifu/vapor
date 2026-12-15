@@ -826,10 +826,11 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "clap",
+ "fastrand",
+ "foldhash",
  "mimalloc",
  "parking_lot",
- "proptest",
- "thiserror",
+ "socket2",
  "tokio",
  "tracing",
  "tracing-subscriber",
