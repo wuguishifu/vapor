@@ -582,6 +582,27 @@ async fn results_longer_than_proto_max_bulk_len_are_refused() {
     d.same("STRLEN k").await;
 }
 
+/// vapor's default of no limit is Redis's largest, `i64::MAX`, which a length that overflows a
+/// `long long` still exceeds. Found by Valkey's suite ("SETRANGE with huge offset"), where vapor
+/// tried to allocate eight exabytes of zeros.
+#[tokio::test]
+async fn no_limit_still_refuses_a_length_past_i64_max() {
+    let mut d = differential!();
+    // vapor's proto-max-bulk-len is its default, 0.
+    let reply = d
+        .redis
+        .cmd("CONFIG SET proto-max-bulk-len 9223372036854775807")
+        .await;
+    assert!(reply == "+OK\r\n", "{reply:?}");
+    d.same("SETRANGE k 9223372036854775807 x").await;
+    d.same("SETRANGE k 9223372036854775806 xy").await;
+    d.same("SETRANGE k 9223372036854775807 \"\"").await;
+    d.same("EXISTS k").await;
+    d.same("SET k abc").await;
+    d.same("SETRANGE k 9223372036854775807 x").await;
+    d.same("GET k").await;
+}
+
 #[tokio::test]
 async fn incr_decr_incrby_and_decrby() {
     let mut d = differential!();

@@ -297,10 +297,13 @@ fn is_option(option: &[u8], word: &str) -> bool {
 }
 
 /// Redis's `checkStringLength`: whether a value of `len` bytes grown by `more` stays within
-/// `proto-max-bulk-len`, which is 0 in vapor for no limit.
+/// `proto-max-bulk-len`, which is 0 in vapor for no limit. No limit is Redis's largest one,
+/// `i64::MAX`: Redis works out the length as a `long long`, and refuses one that overflows it
+/// whatever the limit.
 fn check_length(limit: u64, len: u64, more: u64) -> Result<(), Reply> {
+    let limit = if limit == 0 { i64::MAX as u64 } else { limit };
     match len.checked_add(more) {
-        Some(total) if limit == 0 || total <= limit => Ok(()),
+        Some(total) if total <= limit => Ok(()),
         _ => Err(Reply::error(
             "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
         )),
@@ -323,7 +326,8 @@ mod tests {
 
     #[test]
     fn the_length_limit_is_redis_s_unless_it_is_zero() {
-        assert!(check_length(0, u64::MAX - 1, 1).is_ok());
+        assert!(check_length(0, i64::MAX as u64 - 1, 1).is_ok());
+        assert!(check_length(0, i64::MAX as u64, 1).is_err());
         assert!(check_length(0, u64::MAX, 1).is_err());
         assert!(check_length(10, 5, 5).is_ok());
         assert!(check_length(10, 5, 6).is_err());
