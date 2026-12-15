@@ -8,10 +8,16 @@
 
 #![forbid(unsafe_code)]
 
+mod double;
 pub mod encode;
 mod error;
 mod request;
 mod value;
+
+#[cfg(test)]
+mod proptests;
+#[cfg(test)]
+mod testing;
 
 pub use error::ProtocolError;
 pub use request::{Limits, RequestDecoder, RequestEvent};

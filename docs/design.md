@@ -99,20 +99,41 @@ again, which consumes the two bytes after the payload. Like Redis, the decoder d
 those two bytes are `\r\n`. This hand-off is what lets the server read a huge value straight into
 the store.
 
-**What Redis does that the decoder also does:**
+An inline command's arguments always come out as `Arg`, whatever the threshold: by then the
+whole line has been read, and it's at most `max_inline_len` long.
 
-- `*0`, `*-1` and blank lines are skipped with no event and no reply.
-- A `*<count>` over `max_args`, or not a number: `invalid multibulk length`.
+**What Redis does that the decoder also does** (checked against Redis 7.4 byte by byte; the
+decoder follows `processMultibulkBuffer` and `processInlineBuffer` in Redis's `networking.c`):
+
+- `*0`, any negative count (`*-1`, `*-5`), and blank or all-whitespace lines are skipped with no
+  event and no reply.
+- Numbers are read as Redis's `string2ll` reads them: no `+`, no leading zeros, no `-0`, no
+  spaces.
+- A header line ends at its first `\r`, and the byte after it is skipped whatever it is. The two
+  bytes after an argument aren't checked either. An inline line ends at `\n`, less one `\r`
+  before it.
+- A NUL byte before a line's end hides the end (Redis looks for it with `strchr`), so the line
+  never ends and eventually becomes too long.
+- A `*<count>` over `max_args` (by default Redis's own limit, `i32::MAX`), or not a number:
+  `invalid multibulk length`.
 - A `$<len>` that's negative, not a number, or over `max_bulk_len`: `invalid bulk length`.
-- An argument that doesn't start with `$`: `expected '$', got '<char>'`.
-- A header line or inline command longer than `max_inline_len` (64 KiB) with no line end:
-  `too big mbulk count string`, `too big bulk count string`, `too big inline request`.
-- Inline quotes that don't pair: `unbalanced quotes in request`.
+- An argument that doesn't start with `$`: `expected '$', got '<byte>'`. The byte goes in the
+  reply as it came (a `\r` or `\n` as a space), so `ProtocolError::write_reply` writes the reply
+  rather than its `Display` text.
+- More than `max_inline_len` (64 KiB) waiting with no line end: `too big mbulk count string`,
+  `too big bulk count string`, `too big inline request`. As in Redis, a line that's whole when
+  it's read is never too big, however long; it's just not a number.
+- Inline quotes that don't pair, or a closing quote followed by anything but a space:
+  `unbalanced quotes in request`. Quoting is `sdssplitargs`'s: `"..."` takes `\xHH`, `\n`, `\r`,
+  `\t`, `\b`, `\a` and `\<any byte>`; `'...'` takes only `\'`.
 
 After any of these the server replies `-ERR Protocol error: <message>` and closes the connection.
 
-`Limits::UNAUTHENTICATED` (10 arguments of 16 KiB) applies until a connection authenticates, when
-a password is set. It's Redis's rule, and it means a stranger can't make the server hold much.
+Until a connection authenticates, when a password is set, the server gives it
+`Limits::UNAUTHENTICATED`. It's Redis's rule, and it means a stranger can't make the server hold
+much: a command of more than 10 arguments gets `unauthenticated multibulk length`, and an
+argument over 16 KiB gets `unauthenticated bulk length`. Inline commands aren't limited this way.
+`set_limits` lifts it once the connection authenticates.
 
 ### Replies
 
@@ -130,19 +151,26 @@ stand-in otherwise:
 | `null_array` | `_` | `*-1` |
 | `map_header(pairs)` | `%pairs` | `*2·pairs` |
 | `set_header(len)` | `~len` | `*len` |
-| `push_header(len)` | `>len` | not sent (RESP3 only) |
-| `double` | `,1.5`, `,inf`, `,-inf`, `,nan` | bulk string, formatted as Redis does (`%.17g`) |
+| `push_header(len)` | `>len` | not sent (RESP3 only; Redis sends an array instead) |
+| `double` | `,<text>` | bulk string of the same `<text>` |
 | `boolean` | `#t` / `#f` | `:1` / `:0` |
 | `verbatim_string(format, text)` | `=<len>\r\n<fmt>:<text>` | bulk string of `text` |
 | `big_number` | `(<digits>` | bulk string |
+
+A double's text is Redis 7.4's `d2string`, the same in both protocols: `inf`, `-inf`, `nan`,
+`0`, `-0`; a whole number within ±2^62 as an integer (`3`, `100000000000000000`); anything else
+from Redis's Grisu2 (`fpconv_dtoa`), e.g. `1.5`, `0.1`, `1e+20`, `1e-7`, `1.2345670000001e+6`.
+Grisu2 isn't always the shortest form (`8093.9000000000005`, where Rust would write
+`8093.900000000001`), so `vapor-resp` carries a port of it rather than using Rust's formatting.
 
 `error` writes any `\r` or `\n` in the message as a space, so an error can't break the framing.
 
 ### The client side
 
 `Value`, `decode_value` and `encode_command` are for tests and tools that talk to a server. They
-parse every RESP2 and RESP3 type. vapor's own test client is built on them, so the tests don't
-depend on a third-party client's idea of the protocol.
+parse every RESP2 and RESP3 type, attributes and streamed strings and aggregates included.
+vapor's own test client is built on them, so the tests don't depend on a third-party client's
+idea of the protocol.
 
 ## Values (`vapor-store`)
 
