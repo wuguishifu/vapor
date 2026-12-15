@@ -241,6 +241,16 @@ fn reads_count_hits_and_misses_and_nothing_else_does() {
 }
 
 #[test]
+fn hits_can_be_counted_without_a_guard() {
+    let (store, _clock) = store(4);
+    store.db(1).count_hits(5);
+    store.db(1).count_hits(0);
+    assert!(store.db(0).lock(&[b"gone"]).get(b"gone").is_none());
+    let stats = store.stats();
+    assert_eq!((stats.keyspace_hits, stats.keyspace_misses), (5, 1));
+}
+
+#[test]
 fn a_key_is_used_by_what_reads_its_value_or_writes_to_it() {
     let (store, clock) = store(4);
     let db = store.db(0);

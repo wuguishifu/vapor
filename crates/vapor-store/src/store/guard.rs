@@ -73,11 +73,18 @@ impl Locks<'_> {
 impl<'a> Guard<'a> {
     /// A guard of `db` over shards the caller has just locked, in index order.
     pub(super) fn new(db: &'a Db, locks: Locks<'a>) -> Guard<'a> {
+        // Read with the locks held, so that of two guards over the same shard, the later one
+        // never works with an earlier time.
+        let now = db.core.now();
+        Guard::at(db, locks, now)
+    }
+
+    /// A guard of `db` over shards the caller has just locked, working with a time the caller
+    /// read with them locked: for guards made together, which have to agree on the time.
+    pub(super) fn at(db: &'a Db, locks: Locks<'a>, now: u64) -> Guard<'a> {
         Guard {
             db,
-            // Read with the locks held, so that of two guards over the same shard, the later
-            // one never works with an earlier time.
-            now: db.core.now(),
+            now,
             locks,
             bin: Bin::default(),
             _not_send: PhantomData,

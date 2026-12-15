@@ -38,7 +38,7 @@ async fn a_container_lists_only_the_subcommands_vapor_has() {
     let mut d = differential!();
     // Redis's entry for CLIENT has subcommands vapor doesn't (KILL, PAUSE, TRACKING ...), so the
     // container's own entry differs there and nowhere else.
-    for container in ["client", "config", "command"] {
+    for container in ["client", "config", "command", "object", "memory"] {
         let (vapor, redis) = d.both(["COMMAND", "INFO", container]).await;
         let (vapor, redis) = (&items(&vapor.value)[0], &items(&redis.value)[0]);
         let (vapor, redis) = (items(vapor), items(redis));

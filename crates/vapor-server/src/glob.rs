@@ -245,4 +245,23 @@ mod tests {
         let pattern = format!("{}b", "*a".repeat(40));
         assert!(!glob_match(pattern.as_bytes(), text.as_bytes(), false));
     }
+
+    /// `SCAN ... MATCH` runs this under a shard's lock, so no pattern may cost more than a few
+    /// passes over a key per `*`. Without giving up early once the rest of a pattern has failed
+    /// everywhere, each of these would take time exponential in the number of `*`s.
+    #[test]
+    fn a_match_costs_at_most_a_pass_over_the_key_per_star() {
+        let key = "a".repeat(100_000);
+        let started = std::time::Instant::now();
+        for pattern in [
+            "a*a*a*a*b",
+            "*a*a*a*a*a*a*a*a*a*a*b",
+            "a*?*?*?*?*?*b",
+            "*[a]*[a]*[a]*c",
+        ] {
+            assert!(!glob_match(pattern.as_bytes(), key.as_bytes(), false));
+        }
+        // Exponential would be hours. Linear is milliseconds, even in a debug build.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 }

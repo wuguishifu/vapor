@@ -291,8 +291,14 @@ Entry   { value: Value, expires_at: Option<u64>, last_used }
   A guard asked for a key in a shard it didn't lock panics: a command names every key it will
   touch. A thread holds one guard at a time, and while it holds one it calls nothing else that
   locks shards: not `Store::reserve`, `ensure_memory` or `sweep_expired`, not `Db::scan`,
-  `random_key` or `flush`, and it doesn't drop a `Watcher`. Debug builds panic on any of those,
-  where a release build could deadlock.
+  `random_key`, `count_hits` or `flush`, and it doesn't drop a `Watcher`. Debug builds panic on
+  any of those, where a release build could deadlock.
+- **Two databases at once.** `COPY ... DB` touches a key in each of two databases and is atomic
+  in Redis. `Store::lock_pair(a, keys_a, b, keys_b)` locks both sets of shards together and
+  returns a guard of each, working with one reading of the clock. Every lock in the store is
+  taken in one order, the database's index and then the shard's, so a pair can't deadlock with
+  another pair or with a guard of one database. The two guards count as one: a thread takes
+  them together and drops both before it takes another.
 - **What a guard does to a key.**
 
   | Accessor | Marks the key used | Counts a hit or miss | A change, for `WATCH` |
@@ -307,11 +313,17 @@ Entry   { value: Value, expires_at: Option<u64>, last_used }
 
   The three lookups that change nothing are the three Redis has. `get` is what `GET`, `STRLEN`,
   `GETRANGE`, `MGET` and `TOUCH` do, and the read half of `SET ... GET`, `GETSET`, `GETDEL`,
-  `GETEX` and `COPY`. `peek` is what `TTL`, `TYPE`, `EXISTS` and `OBJECT` do, and what those
-  reads do instead of `get` for a connection that has said `CLIENT NO-TOUCH ON`. `inspect` is
-  what `MEMORY USAGE` does. Whatever a command that writes looks at, it looks at as `get_mut` does:
-  the key is used, and it's neither a hit nor a miss (`SET ... NX`, `RENAMENX`, `EXPIRE`,
-  `APPEND`, `INCR`).
+  `GETEX` and `COPY`. `peek` is what `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`, `TYPE`,
+  `EXISTS` and `OBJECT` do, and what those reads do instead of `get` for a connection that has
+  said `CLIENT NO-TOUCH ON`, all but `TOUCH`, as in Redis. `inspect` is what `MEMORY USAGE`
+  does. Whatever a command that writes looks at, it looks at as `get_mut` does: the key is
+  used, and it's neither a hit nor a miss (`SET ... NX`, `RENAME`, `RENAMENX`, `PERSIST`, `EXPIRE` and its conditions, the target
+  of `COPY`, `APPEND`, `INCR`). `DEL`, `UNLINK`, `KEYS`, `SCAN`, `RANDOMKEY` and `DBSIZE` count
+  nothing, except that `SCAN ... TYPE` counts a hit for each key whose type it checks (each one
+  that has passed `MATCH`), since Redis looks the key up to do that: the scan's filter counts
+  them, and `Db::count_hits` adds them up once the step is done. A differential test runs the
+  key commands on both servers and compares `keyspace_hits` and `keyspace_misses` after each,
+  and another compares which of them reset `OBJECT IDLETIME`.
 
   `get_mut` splits looking from changing, as Redis splits `lookupKeyWrite` from
   `signalModifiedKey`: a command that looks at a value and decides against changing it (`INCR`
@@ -367,6 +379,13 @@ given `KEEPTTL`; changing a value in place (`APPEND`, `SETRANGE`, `INCR`) keeps 
 - `Guard::set_expiry` with a time that has come (`time <= now`) removes the key, as `EXPIRE` does
   in Redis, and counts it as deleted rather than expired.
 
+The expire commands go in Redis's order: their options (`NX`, `XX`, `GT`, `LT`, and the
+combinations that make no sense refused), then the number, then whether it overflows once it's
+milliseconds since the epoch (`invalid expire time in '<command>' command`), then the key. A
+time that has come, a negative one included, deletes the key and answers 1. `GT` and `LT` treat
+no expiry as later than any. Each of these rules, and each command that keeps or clears an
+expiry, has a differential test that compares `TTL` and `PTTL` with Redis's.
+
 ### Scanning
 
 `SCAN` walks keys in order of their 64-bit hash, which is also shard order. The cursor is the
@@ -388,7 +407,11 @@ any other however unevenly they're spread.
 
 `Db::flush` locks every shard, swaps each shard's tables for empty ones, and unlocks: the keys
 leave all at once. They're uncounted and freed afterwards, with no lock held.
-`Store::flush_all` does that to each database in turn.
+`Store::flush_all` does that to each database in turn. `Db::flush_detached` and
+`Store::flush_all_detached` do the same and hand back what they took out, uncounted as keys but
+with the values still counted, as a `FlushedKeys` that's `Send`: dropping it frees them, on
+whatever thread drops it. That's how `FLUSHDB ASYNC` and `FLUSHALL ASYNC` free on a blocking
+thread.
 
 ### The gate
 
@@ -824,6 +847,29 @@ of them often refuses to start. `ECHO` accepts a large argument and streams it b
 `PEXPIREAT` (each with `NX`, `XX`, `GT`, `LT`), `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`,
 `PERSIST`, `OBJECT` (`ENCODING`, `IDLETIME`, `FREQ`, `REFCOUNT`), `MEMORY USAGE`.
 
+- `RENAME` and `COPY` cost the same whatever the value's size: a rename moves the value to the
+  new name, and a copy takes another reference to its chunks, which are copy on write and
+  counted once. Both carry the expiry over.
+- What any command removes is freed once its locks and the gate are released, on the
+  connection's worker thread. `UNLINK` frees on a blocking thread instead when what it removed
+  comes to at least 64 chunks' worth (64 MiB at the default chunk size; Redis's
+  `LAZYFREE_THRESHOLD` counts 64 allocations), and `FLUSHDB ASYNC` and `FLUSHALL ASYNC` always
+  do. The memory stays counted until it's freed. `DEL` and the `SYNC` forms free as any command
+  does, as Redis's do.
+- `KEYS` walks the database in one pass, a shard at a time, and never holds more than one
+  shard. `SCAN ... TYPE` and `TYPE` know one type, `string`; any other name `SCAN` is given
+  matches nothing, as in Redis 7.4, which doesn't refuse a type it doesn't know.
+- `OBJECT ENCODING` and `OBJECT REFCOUNT` say what Redis would say for the value, worked out
+  from its length and content: `int` for an integer in its one canonical form, `embstr` up to
+  44 bytes, `raw` beyond; a reference count of 2147483647 for an integer from 0 to 9999, which
+  Redis shares unless a memory limit and an LRU policy are set, and 1 otherwise. `OBJECT
+  IDLETIME` is whole seconds since the key was last used. `OBJECT FREQ` always gets Redis's
+  error for when no LFU policy is selected, since vapor has none.
+- Options are compared as Redis compares them, in any case and up to a NUL byte
+  (`NX\0anything` is `NX`).
+- `MEMORY USAGE` is what vapor counts for the key: its bytes, 288 for its bookkeeping, and its
+  value's chunks. `SAMPLES` is checked and does nothing, since the count is exact.
+
 **Transactions.** `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`.
 
 ### Large values with ordinary clients
@@ -866,7 +912,17 @@ Deliberate ones. Anything else that differs is a bug.
   each transaction.
 - **Expired keys go in deadline order**, not by sampling, and all of them go before anything is
   evicted.
-- **`SCAN` never returns a key twice**, and its cursors aren't Redis's numbers.
+- **`SCAN` never returns a key twice**, and its cursors aren't Redis's numbers. So the keys a
+  step with a small `COUNT` returns, and the hits a step with `TYPE` counts, aren't the ones
+  Redis's step would; over a whole scan they are.
+- **`OBJECT` answers from the value, not its history.** Redis reports `raw` for a string
+  `APPEND` or `SETRANGE` has changed, however short, and vapor reports what a `SET` of the same
+  bytes would give. Redis's reference count and idle time for a small integer are those of the
+  one shared object: 1 for a `COPY` of one, a large idle time for any key holding one. vapor's
+  are the key's own, and the reference count follows the memory policy as it is now rather
+  than as it was when the value was set.
+- **`MEMORY USAGE` numbers are vapor's own** (see "Memory numbers differ" below), and a key that
+  has expired is gone for it too, where Redis's can still report one that hasn't been removed.
 - **Nothing is persisted.** `SAVE`, `BGSAVE` and the like are unknown commands.
 - **Memory numbers differ.** vapor counts its own allocations; `used_memory` won't match Redis's
   for the same data.

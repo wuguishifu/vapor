@@ -158,7 +158,8 @@ pub(super) fn keep(store: usize, bin: &mut Bin) {
 
 #[cfg(debug_assertions)]
 thread_local! {
-    /// How many guards this thread holds. It should never pass one.
+    /// How many guards this thread holds. It should never pass one, but for the two of a
+    /// [`Store::lock_pair`](super::Store::lock_pair).
     static GUARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -181,9 +182,18 @@ pub(super) fn no_guard_held(doing: &str) {
 
 /// Notes that this thread is about to lock shards for a guard, after checking it holds none.
 pub(super) fn guard_made(doing: &str) {
+    guards_made(doing, 1);
+}
+
+/// Notes that this thread is about to lock shards for `count` guards made together, which lock
+/// in one fixed order between them ([`Store::lock_pair`](super::Store::lock_pair)), after
+/// checking it holds none. Each is noted as dropped on its own.
+pub(super) fn guards_made(doing: &str, count: usize) {
     no_guard_held(doing);
     #[cfg(debug_assertions)]
-    let _ = GUARDS.try_with(|guards| guards.set(guards.get() + 1));
+    let _ = GUARDS.try_with(|guards| guards.set(guards.get() + count));
+    #[cfg(not(debug_assertions))]
+    let _ = count;
 }
 
 /// Notes that this thread dropped its guard.
