@@ -1513,8 +1513,10 @@ Two tracks share one workflow:
 
 How it works:
 
-- The version comes from `wuguishifu/version-bump-workflow@v1` with the prefix `v`, counting from
-  the latest `vX.Y.Z` tag. It's computed once, in the first job, and handed to the others.
+- The version comes from `wuguishifu/version-bump-workflow/plan-release@v1` with the prefix `v`,
+  counting from the latest `vX.Y.Z` tag. It's computed once, in the first job, and handed to the
+  others. The notes, the release and the cleanup use the same repository's `release-notes`,
+  `create-release` and `delete-artifacts` actions.
 - One concurrency group, never cancelled: two runs computing versions at once would pick the same
   one.
 - `skip-release` or `no-deploy` in the merge commit's message skips that merge's release. Changes

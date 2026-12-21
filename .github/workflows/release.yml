@@ -58,15 +58,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       # 'true' for a manual run's stable release, 'false' for a merge's prerelease
-      stable: ${{ github.event_name == 'workflow_dispatch' }}
+      stable: ${{ steps.version.outputs.stable }}
     steps:
-      # A stable release's notes count PRs merged into main, so it has to be built from main.
-      - name: Check branch
-        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
-        run: |
-          echo "::error::stable releases are made from main, not $GITHUB_REF_NAME"
-          exit 1
-
       # The version bump reads tags from the remote, so one commit is enough.
       - name: Checkout
         uses: actions/checkout@v7
@@ -75,12 +68,13 @@ jobs:
 
       # Computed once, here, and handed to every other job, so they can't disagree. Nothing creates
       # the tag until the release job's last step, so a re-run after a failure computes the same one.
-      - name: Bump version
+      # A merge releases a patch prerelease. A manual run releases a stable version, bumped by the
+      # amount it was given, and has to run on main, since its notes count PRs merged into main.
+      - name: Plan release
         id: version
-        uses: wuguishifu/version-bump-workflow@v1
+        uses: wuguishifu/version-bump-workflow/plan-release@v1
         with:
-          # Merges always release a patch; a manual run bumps by the amount it was given.
-          bump-type: ${{ github.event_name == 'workflow_dispatch' && inputs.bump-type || 'patch' }}
+          bump-type: ${{ inputs.bump-type }}
           tag-prefix: v
           # The first release is a bump on top of 0.0.0.
           initial-version: 0.0.0
@@ -184,11 +178,11 @@ jobs:
       # a stable release's notes list the PRs merged since the last one
       pull-requests: read
     steps:
+      # Writing a stable release's notes fetches the history they need.
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # A stable release's notes need the history back to the last stable release, and its tag.
-          fetch-depth: ${{ needs.plan.outputs.stable == 'true' && '0' || '1' }}
+          fetch-depth: 1
 
       - name: Download builds
         uses: actions/download-artifact@v8
@@ -290,92 +284,23 @@ jobs:
       # A stable release lists the PRs merged since the last stable release, or every PR for the
       # first one.
       - name: Write release notes
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          STABLE: ${{ needs.plan.outputs.stable }}
-          IMAGE: ${{ steps.image.outputs.image }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          NOTES="$RUNNER_TEMP/release-notes.md"
-          if [ "$STABLE" != "true" ]; then
-            {
-              echo "Built from $GITHUB_SHA."
-              echo
-              echo "Image: \`$IMAGE:$VERSION\`"
-            } > "$NOTES"
-            cat "$NOTES"
-            exit 0
-          fi
-
-          # Exact vX.Y.Z tags only, as the version bump counts them.
-          PREVIOUS=$(
-            gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' |
-              while read -r TAG; do
-                if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                  echo "${TAG#v}"
-                fi
-              done |
-              sort -t. -k1,1nr -k2,2nr -k3,3nr |
-              head -1
-          )
-
-          if [ -n "$PREVIOUS" ]; then
-            PREVIOUS_TAG="v$PREVIOUS"
-            RANGE="$PREVIOUS_TAG..$GITHUB_SHA"
-            HEADING="Changes since $PREVIOUS_TAG"
-          else
-            RANGE="$GITHUB_SHA"
-            HEADING="Changes"
-          fi
-          echo "Previous stable release: ${PREVIOUS_TAG:-none}"
-
-          # A PR is in this release when the commit it merged as is. PRs are listed once and matched
-          # against the commits, rather than looked up per commit, which would take a request each.
-          COMMITS="$RUNNER_TEMP/commits"
-          git rev-list "$RANGE" > "$COMMITS"
-          CHANGES=$(
-            gh pr list --state merged --base main --limit 1000 \
-              --json number,title,mergeCommit |
-              jq -r --rawfile commits "$COMMITS" '
-                ($commits | split("\n") | map(select(. != "") | {(.): true}) | add // {}) as $in
-                | map(select($in[.mergeCommit.oid // ""])) | sort_by(.number)
-                | .[] | "- \(.title) (#\(.number))"'
-          )
-
-          {
-            echo "## $HEADING"
-            echo
-            echo "${CHANGES:-No pull requests were merged.}"
-            echo
-            echo "Image: \`$IMAGE:$VERSION\`"
-            echo
-            echo "Built from $GITHUB_SHA."
-          } > "$NOTES"
-          cat "$NOTES"
+        id: notes
+        uses: wuguishifu/version-bump-workflow/release-notes@v1
+        with:
+          stable: ${{ needs.plan.outputs.stable }}
+          footer: 'Image: `${{ steps.image.outputs.image }}:${{ needs.plan.outputs.version }}`'
 
       # Creating the release creates the tag the next version counts from, so this is the last step
       # that can fail: anything before it can be re-run and computes the same version.
       - name: Create release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.plan.outputs.tag }}
-          STABLE: ${{ needs.plan.outputs.stable }}
-        run: |
-          ls -l out
-          # A stable release is what "latest" on GitHub points at; prereleases never are.
-          FLAGS=(--latest)
-          if [ "$STABLE" != "true" ]; then
-            FLAGS=(--prerelease --latest=false)
-          fi
-
-          gh release create "$TAG" out/*.tar.gz out/*.sha256 \
-            --target "$GITHUB_SHA" \
-            --title "$TAG" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" \
-            "${FLAGS[@]}"
+        uses: wuguishifu/version-bump-workflow/create-release@v1
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          stable: ${{ needs.plan.outputs.stable }}
+          files: |
+            out/*.tar.gz
+            out/*.sha256
+          notes-file: ${{ steps.notes.outputs.path }}
 
   # The artifacts only carry binaries from build to release, so delete them once the release is
   # out. They're kept (until retention expires) when anything fails, so "Re-run failed jobs" still
@@ -389,13 +314,6 @@ jobs:
       actions: write
     steps:
       - name: Delete build artifacts
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
-            --jq '.artifacts[] | select(.name | startswith("vapor-build-")) | "\(.id) \(.name)"' \
-            | while read -r ID NAME; do
-              echo "Deleting $NAME"
-              gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$ID"
-            done
+        uses: wuguishifu/version-bump-workflow/delete-artifacts@v1
+        with:
+          prefix: vapor-build-
